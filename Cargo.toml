@@ -1,0 +1,46 @@
+[package]
+name = "zecnero-bridge"
+version = "0.1.0"
+authors = ["Zecnero developers"]
+license = "MIT OR Apache-2.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Serves Zecnero block templates to RandomX miners as stratum jobs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uint = "0.10"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[lints.rust]
+unsafe_code = "deny"
+non_ascii_idents = "deny"
+missing_docs = "warn"
+nonstandard_style = { level = "warn", priority = -1 }
+future_incompatible = { level = "warn", priority = -1 }
+
+[lints.clippy]
+await_holding_lock = "warn"
+checked_conversions = "warn"
+implicit_saturating_sub = "warn"
+range_minus_one = "warn"
+range_plus_one = "warn"
+unnecessary_cast = "warn"
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+fallible_impl_from = "warn"
