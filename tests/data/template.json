@@ -1,0 +1,59 @@
+{
+  "capabilities": [],
+  "version": 4,
+  "previousblockhash": "4e74ae3127c402378f9858ee79206995e49937a095cdc20b4171803caa60fe8a",
+  "blockcommitmentshash": "035c874b9d80a9794d87ccecb0e443e011077dc53e9ee30f0f1e4a01a75eacd8",
+  "lightclientroothash": "035c874b9d80a9794d87ccecb0e443e011077dc53e9ee30f0f1e4a01a75eacd8",
+  "finalsaplingroothash": "035c874b9d80a9794d87ccecb0e443e011077dc53e9ee30f0f1e4a01a75eacd8",
+  "defaultroots": {
+    "merkleroot": "977fd9038d1c88ce4b4d14e8830a3b4fd623ed2c8c83e45a2099f6fb211796d4",
+    "chainhistoryroot": "3df2325f0c1d31074b375518a36c8c4c5c74dd8a1db923ccdd521457af2a6542",
+    "authdataroot": "25c2f8e74ea56747d56f5196b7609ebb0cff2b4f86b02bf5666804c8f365888d",
+    "blockcommitmentshash": "035c874b9d80a9794d87ccecb0e443e011077dc53e9ee30f0f1e4a01a75eacd8"
+  },
+  "transactions": [
+    {
+      "data": "050000807a65636e65726f207472616e73616374696f6e206f6e65",
+      "hash": "93f9a7ffe2e88859d3fe18bd1cefa2ae08cb0022cfea60a8fd3f309036f104d2",
+      "authdigest": "ac9d785fccf7f2625e8b9355e73c15462343f77e142b4a901a4334ff7ee0d3ac",
+      "depends": [],
+      "fee": 1000,
+      "sigops": 0,
+      "required": false
+    },
+    {
+      "data": "050000807a65636e65726f207472616e73616374696f6e2074776f",
+      "hash": "182bb26a386f20e2c161d35040de0515c55baeaaaf620ba41a6660409f4772b4",
+      "authdigest": "1be7b617ba678fb6561ea2d172ce4b6349d2da18face57a858dc95b8da29bf09",
+      "depends": [],
+      "fee": 2000,
+      "sigops": 0,
+      "required": false
+    }
+  ],
+  "coinbasetxn": {
+    "data": "050000807a65636e65726f20636f696e626173652066697874757265",
+    "hash": "bb44ec51144f49caad3938a81537acf355f944b5f74d9195aa1df7df12d36c38",
+    "authdigest": "05ea4ab5990cfd97ae069ab1ce66c253535332e6708f348936a37ad873a5a1c5",
+    "depends": [],
+    "fee": -3000,
+    "sigops": 0,
+    "required": true
+  },
+  "longpollid": "0000000000000000000000000000000000000000000000",
+  "target": "0000100000000000000000000000000000000000000000000000000000000000",
+  "mintime": 1800000000,
+  "mutable": [
+    "time",
+    "transactions",
+    "prevblock"
+  ],
+  "noncerange": "00000000ffffffff",
+  "sigoplimit": 20000,
+  "sizelimit": 2000000,
+  "curtime": 1800000075,
+  "bits": "1e100000",
+  "height": 4161,
+  "maxtime": 1800002700,
+  "submitold": true
+}

@@ -1,0 +1,127 @@
+//! Tests for the template's field types and byte orders.
+
+use super::*;
+
+use crate::job::header::tests::{template, TEMPLATE_JSON};
+
+#[test]
+fn seed_heights_match_the_specification_table() {
+    // The rows of specification section 5.4.2.
+    for (height, expected) in [
+        (1, 0),
+        (2112, 0),
+        (2113, 2048),
+        (4160, 2048),
+        (4161, 4096),
+        (6209, 6144),
+    ] {
+        assert_eq!(seed_height(height), expected, "at height {height}");
+    }
+
+    // The key changes every 2048 blocks and is fixed 64 blocks before its
+    // first use, so the seed block is never less than 64 below the tip the
+    // template extends. That is what makes caching it safe under the
+    // 20-block reorganization limit of specification section 8.1.
+    for height in [2113u32, 4161, 6209, 100_001] {
+        assert!(height - 1 - seed_height(height) >= 64, "at height {height}");
+    }
+}
+
+#[test]
+fn seed_heights_are_multiples_of_the_epoch_length() {
+    for height in (1u32..20_000).step_by(37) {
+        assert_eq!(seed_height(height) % SEED_EPOCH_BLOCKS, 0);
+        assert!(seed_height(height) < height);
+    }
+}
+
+#[test]
+fn hashes_are_reversed_out_of_the_node_s_hex() {
+    let display = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    let hash: Hash32 = serde_json::from_value(serde_json::json!(display)).unwrap();
+
+    let mut expected = hex::decode(display).unwrap();
+    expected.reverse();
+
+    assert_eq!(hash.internal_order().as_slice(), expected.as_slice());
+    assert_eq!(hash.display_hex(), display);
+    assert_eq!(hash.to_string(), display);
+}
+
+#[test]
+fn a_seed_hash_is_not_reversed() {
+    // The one 32-byte field of the template that is already in the order
+    // RandomX consumes (`docs/plans/bridge-node-contract.md` section 3).
+    let hex_string = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    let seed: SeedHash = serde_json::from_value(serde_json::json!(hex_string)).unwrap();
+
+    assert_eq!(seed.0.as_slice(), hex::decode(hex_string).unwrap());
+
+    let hash: Hash32 = serde_json::from_value(serde_json::json!(hex_string)).unwrap();
+    assert_ne!(seed.0, hash.internal_order());
+}
+
+#[test]
+fn hashes_of_the_wrong_length_are_refused() {
+    for bad in ["", "00", "00112233", &"ab".repeat(31), &"ab".repeat(33)] {
+        assert!(serde_json::from_value::<Hash32>(serde_json::json!(bad)).is_err());
+    }
+}
+
+#[test]
+fn compact_and_expanded_targets_are_big_endian() {
+    let bits: CompactDifficulty = serde_json::from_value(serde_json::json!("1e100000")).unwrap();
+    assert_eq!(bits.0, 0x1e10_0000);
+
+    let target: ExpandedTarget = serde_json::from_value(serde_json::json!(
+        "0000000000000000000000000000000000000000000000000000000000000100"
+    ))
+    .unwrap();
+    assert_eq!(target.0, U256::from(256u32));
+
+    // Round trips, so a fixture written by the bridge is one the node would
+    // have printed.
+    assert_eq!(serde_json::to_value(bits).unwrap(), "1e100000");
+}
+
+#[test]
+fn the_fixture_parses_and_keeps_the_fields_the_bridge_needs() {
+    let template = template();
+
+    assert_eq!(template.version, 4);
+    assert_eq!(template.height, 4161);
+    assert_eq!(template.bits.0, 0x1e10_0000);
+    assert_eq!(template.transactions.len(), 2);
+    assert_eq!(template.size_limit, Some(2_000_000));
+    assert_eq!(template.submit_old, Some(true));
+    assert!(template.long_poll_id.is_some());
+
+    // The node extension of `docs/plans/bridge-node-contract.md` section 3 is
+    // absent until M2, and the bridge must cope.
+    assert_eq!(template.seed_hash, None);
+    assert_eq!(template.seed_height, None);
+}
+
+#[test]
+fn unknown_template_fields_are_ignored() {
+    // The fixture already carries fields the bridge does not read, such as
+    // `mutable` and `sigoplimit`. A node that adds another must not break it.
+    let mut value: serde_json::Value = serde_json::from_str(TEMPLATE_JSON).unwrap();
+    value["somethingnew"] = serde_json::json!({ "added": "by a later node" });
+
+    let template: BlockTemplate = serde_json::from_value(value).unwrap();
+
+    assert_eq!(template.height, 4161);
+}
+
+#[test]
+fn the_seed_fields_are_read_when_the_node_has_them() {
+    let mut value: serde_json::Value = serde_json::from_str(TEMPLATE_JSON).unwrap();
+    value["seedhash"] = serde_json::json!("ff".repeat(32));
+    value["seedheight"] = serde_json::json!(4096);
+
+    let template: BlockTemplate = serde_json::from_value(value).unwrap();
+
+    assert_eq!(template.seed_hash, Some(SeedHash([0xff; 32])));
+    assert_eq!(template.seed_height, Some(seed_height(template.height)));
+}

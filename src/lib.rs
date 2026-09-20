@@ -9,3 +9,4 @@
 //! and `docs/plans/bridge-miner-contract.md`.
 
 pub mod job;
+pub mod node;
