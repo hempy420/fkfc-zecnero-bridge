@@ -4,6 +4,7 @@
 //! or submitting a block that is not the one the miner hashed.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -139,6 +140,38 @@ async fn two_miners_are_given_different_extra_nonces_for_one_template() {
     assert_ne!(one["job_id"], two["job_id"]);
 }
 
+#[tokio::test]
+async fn a_new_tip_pushes_a_job_and_retires_the_old_one() {
+    let (node_addr, submitted) = mock_node().await;
+    let stratum_addr = bridge_polling_every(node_addr, 1).await;
+
+    let mut miner = Miner::connect(stratum_addr).await;
+    let first = miner.login().await;
+    let first_id = first["job_id"].as_str().unwrap().to_string();
+
+    // The mock node extends a different tip from its second template on, so
+    // the bridge pushes new work without being asked.
+    let second = miner.next_job().await;
+
+    assert_ne!(second["job_id"], first["job_id"]);
+    assert_ne!(second["blob"], first["blob"]);
+    assert_eq!(second["algo"], "rx/zecnero");
+
+    // Work for the replaced tip is refused, and told apart from a job that
+    // never existed.
+    let reply = miner.submit(&first_id, "01000000", WINNING_RESULT).await;
+
+    assert_eq!(reply["error"]["message"], "Job not found");
+    assert!(submitted.lock().unwrap().is_empty());
+
+    // The new job still wins blocks.
+    let second_id = second["job_id"].as_str().unwrap().to_string();
+    let reply = miner.submit(&second_id, "01000000", WINNING_RESULT).await;
+
+    assert_eq!(reply["result"]["status"], "OK");
+    wait_for_a_block(&submitted).await;
+}
+
 /// A scripted miner.
 struct Miner {
     /// Lines from the bridge.
@@ -201,6 +234,22 @@ impl Miner {
         panic!("the bridge never had any work");
     }
 
+    /// Reads the next job the bridge pushes.
+    async fn next_job(&mut self) -> Value {
+        loop {
+            let mut line = String::new();
+            self.reader.read_line(&mut line).await.unwrap();
+
+            let message: Value = serde_json::from_str(line.trim()).unwrap();
+
+            if message["method"] == "job" {
+                assert!(message.get("id").is_none(), "a job is a notification");
+
+                return message["params"].clone();
+            }
+        }
+    }
+
     /// Submits a share.
     async fn submit(&mut self, job_id: &str, nonce: &str, result: &str) -> Value {
         let session = if self.session.is_empty() {
@@ -253,7 +302,15 @@ impl Miner {
 }
 
 /// Starts the bridge against a mock node, and returns its stratum address.
+///
+/// One template only: the poll interval is long enough that no test races a
+/// refresh it did not ask for.
 async fn bridge(node_addr: SocketAddr) -> SocketAddr {
+    bridge_polling_every(node_addr, 3600).await
+}
+
+/// Starts the bridge with a poll interval of its own.
+async fn bridge_polling_every(node_addr: SocketAddr, poll_interval_secs: u64) -> SocketAddr {
     let listen_addr = free_port().await;
 
     let config = Config {
@@ -265,9 +322,8 @@ async fn bridge(node_addr: SocketAddr) -> SocketAddr {
             ..NodeConfig::default()
         },
         mining: MiningConfig {
-            // One template, so the test is not racing a refresh.
             long_poll: false,
-            poll_interval_secs: 3600,
+            poll_interval_secs,
             retry_interval_secs: 1,
         },
         stratum: StratumConfig {
@@ -313,6 +369,7 @@ async fn mock_node() -> (SocketAddr, Submitted) {
     let submitted: Submitted = Arc::new(Mutex::new(Vec::new()));
 
     let recorded = submitted.clone();
+    let templates = Arc::new(AtomicUsize::new(0));
 
     tokio::spawn(async move {
         loop {
@@ -321,7 +378,8 @@ async fn mock_node() -> (SocketAddr, Submitted) {
             };
 
             let recorded = recorded.clone();
-            tokio::spawn(async move { serve_node(stream, recorded).await });
+            let templates = templates.clone();
+            tokio::spawn(async move { serve_node(stream, recorded, templates).await });
         }
     });
 
@@ -329,7 +387,7 @@ async fn mock_node() -> (SocketAddr, Submitted) {
 }
 
 /// Answers every JSON-RPC request on one connection.
-async fn serve_node(mut stream: TcpStream, submitted: Submitted) {
+async fn serve_node(mut stream: TcpStream, submitted: Submitted, templates: Arc<AtomicUsize>) {
     loop {
         let Some(request) = read_http_request(&mut stream).await else {
             return;
@@ -347,6 +405,15 @@ async fn serve_node(mut stream: TcpStream, submitted: Submitted) {
 
                     // The bridge must cope without the M2 seed fields.
                     template.as_object_mut().unwrap().remove("seedhash");
+
+                    // Every template after the first extends a different tip,
+                    // so a test can watch the bridge push new work and retire
+                    // the old.
+                    let served = templates.fetch_add(1, AtomicOrdering::SeqCst);
+
+                    if served > 0 {
+                        template["previousblockhash"] = json!(format!("{served:064x}"));
+                    }
 
                     template
                 }
