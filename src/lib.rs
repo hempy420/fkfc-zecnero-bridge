@@ -8,7 +8,253 @@
 //! The two interfaces are written down in `docs/plans/bridge-node-contract.md`
 //! and `docs/plans/bridge-miner-contract.md`.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+use crate::config::{Config, MiningConfig, StratumConfig};
+use crate::error::BridgeError;
+use crate::job::header::{self, HeaderPrefix, EXTRA_NONCE_LEN};
+use crate::job::{share_target, JobStore, Work};
+use crate::node::template::{self, BlockTemplate};
+use crate::node::{NodeClient, ProposalOutcome};
+use crate::stratum::Server;
+
 pub mod config;
 pub mod error;
 pub mod job;
 pub mod node;
+pub mod stratum;
+
+/// Runs the bridge until it is interrupted or the listener fails.
+pub async fn run(config: Config) -> Result<(), BridgeError> {
+    let node = Arc::new(NodeClient::new(&config.node)?);
+    let store = Arc::new(Mutex::new(JobStore::new(config.stratum.keep_jobs)));
+    let (work_tx, work_rx) = watch::channel(None);
+    let listener = TcpListener::bind(config.stratum.listen_addr).await?;
+
+    let server = Arc::new(Server::new(
+        store.clone(),
+        work_rx,
+        node.clone(),
+        config.stratum.clone(),
+    ));
+
+    let templates = tokio::spawn(template_task(
+        node,
+        config.mining.clone(),
+        config.stratum.clone(),
+        work_tx,
+        store,
+    ));
+
+    tokio::select! {
+        result = stratum::serve(listener, server) => result?,
+        _ = templates => tracing::error!("the template task stopped"),
+        result = tokio::signal::ctrl_c() => {
+            result?;
+            tracing::info!("interrupted, shutting down");
+        }
+    }
+
+    Ok(())
+}
+
+/// Fetches one template, assembles its block, and asks the node whether the
+/// block is well formed.
+///
+/// Proposal mode does not check proof of work, so this tests the bridge's
+/// header serialization against the node's without any mining. See
+/// `docs/plans/bridge-node-contract.md` section 9.
+pub async fn check_template(config: &Config) -> Result<(), BridgeError> {
+    let node = NodeClient::new(&config.node)?;
+    let template = node.block_template(None).await?;
+
+    tracing::info!(
+        height = template.height,
+        transactions = template.transactions.len(),
+        previous_block = %template.previous_block_hash,
+        "fetched a template",
+    );
+
+    let target = header::check_template(&template)?;
+    tracing::info!(target = %format_args!("{target:#x}"), "the template agrees with itself");
+
+    let prefix = HeaderPrefix::new(&template, [0u8; EXTRA_NONCE_LEN])?;
+    let pow_input = *prefix.job_blob()?;
+    let block = header::serialize_block(&pow_input, &template);
+
+    tracing::info!(
+        bytes = block.len(),
+        block = %hex::encode(reversed(header::block_hash(&pow_input))),
+        "assembled the block",
+    );
+
+    match node.propose_block(&hex::encode(&block)).await? {
+        ProposalOutcome::Valid => {
+            tracing::info!("the node accepted the proposal: the assembled block is well formed");
+            Ok(())
+        }
+        ProposalOutcome::Rejected(reason) => {
+            tracing::error!(%reason, "the node rejected the proposal");
+            Ok(())
+        }
+    }
+}
+
+/// Keeps the current work up to date with the node.
+///
+/// A failure here is not fatal: the node may be starting, syncing, or without a
+/// miner address, and the bridge waits it out rather than exiting under a
+/// process supervisor.
+async fn template_task(
+    node: Arc<NodeClient>,
+    mining: MiningConfig,
+    stratum: StratumConfig,
+    work_tx: watch::Sender<Option<Arc<Work>>>,
+    store: Arc<Mutex<JobStore>>,
+) {
+    let mut seeds: HashMap<u32, [u8; 32]> = HashMap::new();
+    let mut long_poll_id: Option<String> = None;
+    let mut previous_tip: Option<[u8; 32]> = None;
+    let mut generation: u64 = 0;
+
+    loop {
+        let sent = long_poll_id.clone();
+        let template = match node.block_template(sent.as_deref()).await {
+            Ok(template) => template,
+            Err(error) => {
+                tracing::warn!(%error, "could not get a block template, will retry");
+                sleep_secs(mining.retry_interval_secs).await;
+                continue;
+            }
+        };
+
+        let repeated = mining.long_poll && sent.is_some() && sent == template.long_poll_id;
+
+        long_poll_id = if mining.long_poll {
+            template.long_poll_id.clone()
+        } else {
+            None
+        };
+
+        match build_work(&node, template, &mut seeds, &stratum, generation + 1).await {
+            Ok(work) => {
+                generation += 1;
+
+                let tip = work.template.previous_block_hash.internal_order();
+                let tip_changed = previous_tip.is_some_and(|previous| previous != tip);
+                previous_tip = Some(tip);
+
+                if tip_changed || work.template.submit_old == Some(false) {
+                    store
+                        .lock()
+                        .expect("job store lock is never poisoned")
+                        .retire_before(generation);
+                }
+
+                tracing::info!(
+                    height = work.template.height,
+                    transactions = work.template.transactions.len(),
+                    tip_changed,
+                    "new work",
+                );
+
+                if work_tx.send(Some(Arc::new(work))).is_err() {
+                    return;
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, "could not use the node's block template");
+                sleep_secs(mining.retry_interval_secs).await;
+                continue;
+            }
+        }
+
+        if !mining.long_poll || repeated {
+            sleep_secs(mining.poll_interval_secs).await;
+        }
+    }
+}
+
+/// Turns a template into work, fetching the RandomX key if it is not cached.
+async fn build_work(
+    node: &NodeClient,
+    template: BlockTemplate,
+    seeds: &mut HashMap<u32, [u8; 32]>,
+    stratum: &StratumConfig,
+    generation: u64,
+) -> Result<Work, BridgeError> {
+    let network_target = header::check_template(&template)?;
+    let seed_hash = seed_hash(node, &template, seeds).await?;
+
+    Ok(Work {
+        seed_hash,
+        network_target,
+        share_target: share_target(network_target, stratum.share_difficulty),
+        generation,
+        template: Arc::new(template),
+    })
+}
+
+/// The RandomX key for a template's height (specification section 5.4.2).
+///
+/// The node's own `seedhash` is used when it has one. Otherwise the key comes
+/// from `getblockhash`, reversed into the order RandomX consumes, and is cached
+/// by seed height: the seed block is at least 64 blocks below the tip and the
+/// reorganization limit of specification section 8.1 is 20, so a cached key can
+/// never be replaced.
+async fn seed_hash(
+    node: &NodeClient,
+    template: &BlockTemplate,
+    seeds: &mut HashMap<u32, [u8; 32]>,
+) -> Result<[u8; 32], BridgeError> {
+    let height = template::seed_height(template.height);
+
+    if let Some(node_height) = template.seed_height {
+        if node_height != height {
+            tracing::warn!(
+                node = node_height,
+                bridge = height,
+                block = template.height,
+                "the node's seed height disagrees with specification section 5.4.2",
+            );
+        }
+    }
+
+    if let Some(seed_hash) = template.seed_hash {
+        return Ok(seed_hash.0);
+    }
+
+    if let Some(seed_hash) = seeds.get(&height) {
+        return Ok(*seed_hash);
+    }
+
+    // `getblockhash` prints in display order; the key is the same bytes
+    // reversed (specification section 5.4.2).
+    let seed_hash = node.block_hash(height).await?.internal_order();
+    seeds.insert(height, seed_hash);
+
+    tracing::info!(
+        seed_height = height,
+        seed_hash = %hex::encode(seed_hash),
+        "fetched a RandomX key",
+    );
+
+    Ok(seed_hash)
+}
+
+/// Waits for a number of seconds.
+async fn sleep_secs(secs: u64) {
+    tokio::time::sleep(Duration::from_secs(secs)).await;
+}
+
+/// Reverses 32 bytes, to print an internal-order value the way the node would.
+fn reversed(mut bytes: [u8; 32]) -> [u8; 32] {
+    bytes.reverse();
+
+    bytes
+}

@@ -1,0 +1,438 @@
+//! End to end: a mock node, the bridge, and a scripted miner.
+//!
+//! This is the test that would catch the bridge submitting work it should not,
+//! or submitting a block that is not the one the miner hashed.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+use zecnero_bridge::config::{Config, MiningConfig, NodeConfig, StratumConfig};
+
+/// The template fixture, the same one the unit tests use.
+const TEMPLATE_JSON: &str = include_str!("data/template.json");
+
+/// The hash of the seed block at height 4096, as `getblockhash` prints it.
+const SEED_BLOCK_HASH_DISPLAY: &str =
+    "00000000000000000123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// A hash that meets any target: zero as a little-endian integer.
+const WINNING_RESULT: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// A hash that meets no target a Zecnero chain can have.
+const LOSING_RESULT: &str = "00000000000000000000000000000000000000000000000000000000000000ff";
+
+/// The blocks a mock node was asked to accept.
+type Submitted = Arc<Mutex<Vec<String>>>;
+
+#[tokio::test]
+async fn a_miner_logs_in_hashes_and_the_bridge_submits_the_block() {
+    let (node_addr, submitted) = mock_node().await;
+    let stratum_addr = bridge(node_addr).await;
+
+    let mut miner = Miner::connect(stratum_addr).await;
+    let job = miner.login().await;
+
+    // The job is the one of `docs/plans/bridge-miner-contract.md` section 3.
+    assert_eq!(job["algo"], "rx/zecnero");
+    assert_eq!(job["height"], 4161);
+    assert_eq!(job["target"], "0000000000100000");
+
+    let blob = job["blob"].as_str().unwrap().to_string();
+    assert_eq!(blob.len(), 280, "the blob is 140 bytes");
+
+    // Bytes 108 to 111 are zero, or XMRig would switch to nicehash mode and
+    // cut its nonce range to 2^24 without saying so.
+    assert_eq!(&blob[216..224], "00000000");
+
+    // Bytes 112 to 139 are this connection's extra nonce, and are not zero.
+    assert_ne!(&blob[224..280], &"0".repeat(56));
+
+    // The seed hash is the `getblockhash` result reversed: the node prints in
+    // display order, RandomX consumes the other (specification section 5.4.2).
+    let mut seed = hex::decode(SEED_BLOCK_HASH_DISPLAY).unwrap();
+    seed.reverse();
+    assert_eq!(job["seed_hash"], hex::encode(&seed));
+
+    // A share that does not meet the target is rejected, and nothing reaches
+    // the node.
+    let job_id = job["job_id"].as_str().unwrap().to_string();
+    let reply = miner.submit(&job_id, "02000000", LOSING_RESULT).await;
+
+    assert_eq!(reply["error"]["message"], "Low difficulty share");
+    assert!(reply["result"].is_null());
+    assert!(
+        submitted.lock().unwrap().is_empty(),
+        "a losing share must not reach the node",
+    );
+
+    // A share that meets it is accepted, and the node gets the block.
+    let reply = miner.submit(&job_id, "01000000", WINNING_RESULT).await;
+
+    assert_eq!(reply["result"]["status"], "OK");
+    assert!(reply["error"].is_null());
+
+    let block = wait_for_a_block(&submitted).await;
+
+    // The block is the header the miner hashed, with its nonce at offset 108
+    // and the bridge's extra nonce untouched, then the empty solution and the
+    // template's own transactions.
+    assert_eq!(&block[..216], &blob[..216], "the header before the nonce");
+    assert_eq!(&block[216..224], "01000000", "the miner's nonce at 108");
+    assert_eq!(&block[224..280], &blob[224..280], "the extra nonce");
+    assert_eq!(&block[280..282], "00", "an empty solution");
+    assert_eq!(&block[282..284], "03", "three transactions");
+
+    let template: Value = serde_json::from_str(TEMPLATE_JSON).unwrap();
+    assert!(block.ends_with(template["transactions"][1]["data"].as_str().unwrap()));
+    assert!(block.contains(template["coinbasetxn"]["data"].as_str().unwrap()));
+}
+
+#[tokio::test]
+async fn a_share_for_an_unknown_job_is_rejected() {
+    let (node_addr, submitted) = mock_node().await;
+    let stratum_addr = bridge(node_addr).await;
+
+    let mut miner = Miner::connect(stratum_addr).await;
+    miner.login().await;
+
+    let reply = miner.submit("not a job", "01000000", WINNING_RESULT).await;
+
+    assert_eq!(reply["error"]["message"], "Invalid job id");
+    assert!(submitted.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_submit_before_a_login_is_refused() {
+    let (node_addr, _submitted) = mock_node().await;
+    let stratum_addr = bridge(node_addr).await;
+
+    let mut miner = Miner::connect(stratum_addr).await;
+    let reply = miner.submit("1", "01000000", WINNING_RESULT).await;
+
+    assert_eq!(reply["error"]["message"], "Unauthenticated");
+}
+
+#[tokio::test]
+async fn two_miners_are_given_different_extra_nonces_for_one_template() {
+    let (node_addr, _submitted) = mock_node().await;
+    let stratum_addr = bridge(node_addr).await;
+
+    let mut first = Miner::connect(stratum_addr).await;
+    let mut second = Miner::connect(stratum_addr).await;
+
+    let one = first.login().await;
+    let two = second.login().await;
+
+    let one_blob = one["blob"].as_str().unwrap();
+    let two_blob = two["blob"].as_str().unwrap();
+
+    // Same template, so everything up to the nonce field matches.
+    assert_eq!(&one_blob[..216], &two_blob[..216]);
+
+    // Different extra nonce, so they do not search the same space.
+    assert_ne!(&one_blob[224..], &two_blob[224..]);
+    assert_ne!(one["job_id"], two["job_id"]);
+}
+
+/// A scripted miner.
+struct Miner {
+    /// Lines from the bridge.
+    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+
+    /// Requests to the bridge.
+    writer: tokio::net::tcp::OwnedWriteHalf,
+
+    /// The session identifier from the login reply.
+    session: String,
+
+    /// Counts requests.
+    next_id: u64,
+}
+
+impl Miner {
+    /// Connects to the bridge, waiting for it to bind.
+    async fn connect(addr: SocketAddr) -> Self {
+        for _ in 0..100 {
+            if let Ok(stream) = TcpStream::connect(addr).await {
+                let (reader, writer) = stream.into_split();
+
+                return Self {
+                    reader: BufReader::new(reader),
+                    writer,
+                    session: String::new(),
+                    next_id: 0,
+                };
+            }
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        panic!("the bridge never accepted a connection");
+    }
+
+    /// Logs in and returns the first job, waiting for the bridge to have work.
+    async fn login(&mut self) -> Value {
+        for _ in 0..100 {
+            let reply = self
+                .call(
+                    "login",
+                    json!({"login": "zecnero", "pass": "x", "agent": "XMRig/6.26.0"}),
+                )
+                .await;
+
+            if let Some(job) = reply["result"]["job"].as_object() {
+                self.session = reply["result"]["id"].as_str().unwrap().to_string();
+
+                assert_eq!(reply["result"]["status"], "OK");
+                assert_eq!(reply["result"]["extensions"], json!(["algo", "keepalive"]));
+
+                return Value::Object(job.clone());
+            }
+
+            // The bridge has no template yet.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        panic!("the bridge never had any work");
+    }
+
+    /// Submits a share.
+    async fn submit(&mut self, job_id: &str, nonce: &str, result: &str) -> Value {
+        let session = if self.session.is_empty() {
+            "not a session".to_string()
+        } else {
+            self.session.clone()
+        };
+
+        self.call(
+            "submit",
+            json!({
+                "id": session,
+                "job_id": job_id,
+                "nonce": nonce,
+                "result": result,
+                "algo": "rx/zecnero",
+            }),
+        )
+        .await
+    }
+
+    /// Sends a request and reads the reply, skipping any job notification.
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = self.next_id;
+
+        let request = json!({
+            "id": id,
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+
+        self.writer
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+
+        loop {
+            let mut line = String::new();
+            self.reader.read_line(&mut line).await.unwrap();
+
+            let message: Value = serde_json::from_str(line.trim()).unwrap();
+
+            if message["id"] == json!(id) {
+                return message;
+            }
+        }
+    }
+}
+
+/// Starts the bridge against a mock node, and returns its stratum address.
+async fn bridge(node_addr: SocketAddr) -> SocketAddr {
+    let listen_addr = free_port().await;
+
+    let config = Config {
+        node: NodeConfig {
+            rpc_url: format!("http://{node_addr}"),
+            rpc_user: Some("zecnero".to_string()),
+            rpc_password: Some("test".to_string()),
+            timeout_secs: 5,
+            ..NodeConfig::default()
+        },
+        mining: MiningConfig {
+            // One template, so the test is not racing a refresh.
+            long_poll: false,
+            poll_interval_secs: 3600,
+            retry_interval_secs: 1,
+        },
+        stratum: StratumConfig {
+            listen_addr,
+            ..StratumConfig::default()
+        },
+    };
+
+    tokio::spawn(async move {
+        zecnero_bridge::run(config).await.unwrap();
+    });
+
+    listen_addr
+}
+
+/// A port nothing is listening on.
+async fn free_port() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    addr
+}
+
+/// Waits for the mock node to be given a block.
+async fn wait_for_a_block(submitted: &Submitted) -> String {
+    for _ in 0..200 {
+        if let Some(block) = submitted.lock().unwrap().first() {
+            return block.clone();
+        }
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    panic!("the bridge never submitted a block");
+}
+
+/// A node that answers the three calls the bridge makes, and records the
+/// blocks it is given.
+async fn mock_node() -> (SocketAddr, Submitted) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let submitted: Submitted = Arc::new(Mutex::new(Vec::new()));
+
+    let recorded = submitted.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+
+            let recorded = recorded.clone();
+            tokio::spawn(async move { serve_node(stream, recorded).await });
+        }
+    });
+
+    (addr, submitted)
+}
+
+/// Answers every JSON-RPC request on one connection.
+async fn serve_node(mut stream: TcpStream, submitted: Submitted) {
+    loop {
+        let Some(request) = read_http_request(&mut stream).await else {
+            return;
+        };
+
+        let method = request["method"].as_str().unwrap_or_default();
+        let params = &request["params"];
+
+        let result = match method {
+            "getblocktemplate" => {
+                if params[0]["mode"] == "proposal" {
+                    Value::Null
+                } else {
+                    let mut template: Value = serde_json::from_str(TEMPLATE_JSON).unwrap();
+
+                    // The bridge must cope without the M2 seed fields.
+                    template.as_object_mut().unwrap().remove("seedhash");
+
+                    template
+                }
+            }
+            "getblockhash" => {
+                assert_eq!(params[0], 4096, "the seed height of 4161");
+
+                json!(SEED_BLOCK_HASH_DISPLAY)
+            }
+            "submitblock" => {
+                submitted
+                    .lock()
+                    .unwrap()
+                    .push(params[0].as_str().unwrap().to_string());
+
+                Value::Null
+            }
+            other => panic!("the bridge called {other}, which the contract does not have"),
+        };
+
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "error": Value::Null,
+            "result": result,
+        })
+        .to_string();
+
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body,
+        );
+
+        if stream.write_all(response.as_bytes()).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Reads one HTTP request and returns its JSON body.
+async fn read_http_request(stream: &mut TcpStream) -> Option<Value> {
+    let mut buffer = Vec::new();
+
+    let headers_end = loop {
+        if let Some(at) = find(&buffer, b"\r\n\r\n") {
+            break at + 4;
+        }
+
+        let mut chunk = [0u8; 1024];
+        let read = stream.read(&mut chunk).await.ok()?;
+
+        if read == 0 {
+            return None;
+        }
+
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+
+    let headers = String::from_utf8_lossy(&buffer[..headers_end]).to_lowercase();
+    let length: usize = headers
+        .split("content-length:")
+        .nth(1)?
+        .split("\r\n")
+        .next()?
+        .trim()
+        .parse()
+        .ok()?;
+
+    while buffer.len() < headers_end + length {
+        let mut chunk = [0u8; 1024];
+        let read = stream.read(&mut chunk).await.ok()?;
+
+        if read == 0 {
+            return None;
+        }
+
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+
+    serde_json::from_slice(&buffer[headers_end..headers_end + length]).ok()
+}
+
+/// The first index of `needle` in `haystack`.
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
