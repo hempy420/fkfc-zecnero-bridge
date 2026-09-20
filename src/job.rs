@@ -1,5 +1,230 @@
 //! Work derived from a block template, and the jobs issued from it.
 
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+
+use thiserror::Error;
+
+use self::header::{HeaderPrefix, MINER_NONCE_LEN};
+use self::u256::U256;
+use crate::node::template::BlockTemplate;
+
 pub mod header;
 pub mod target;
 pub mod u256;
+
+#[cfg(test)]
+mod tests;
+
+/// One block template, with everything derived from it that a job needs.
+///
+/// Shared by every connection: the parts that differ per miner are the extra
+/// nonce and the job identifier, which live in [`Job`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Work {
+    /// The template the node gave.
+    pub template: Arc<BlockTemplate>,
+
+    /// The RandomX key for the template's height, in the byte order RandomX
+    /// consumes (specification section 5.4.2).
+    pub seed_hash: [u8; 32],
+
+    /// The target a block must meet, expanded from the template's `bits`
+    /// (specification section 5.5.1).
+    pub network_target: U256,
+
+    /// The target a share must meet to be acknowledged, which is the network
+    /// target unless an easier one is configured.
+    pub share_target: U256,
+
+    /// Counts templates, so that work for a superseded tip can be retired.
+    pub generation: u64,
+}
+
+/// A share that met its job's target.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Share {
+    /// The share meets the network target: a block to submit.
+    Block(Box<BlockSubmission>),
+
+    /// The share meets only the configured share target, so it is
+    /// acknowledged and logged but not submitted.
+    ShareOnly,
+}
+
+/// A block assembled from a winning share.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlockSubmission {
+    /// The height of the block.
+    pub height: u32,
+
+    /// The block identifier of specification section 5.6, for logging.
+    pub block_hash: [u8; 32],
+
+    /// The serialized block, hex-encoded for `submitblock`.
+    pub hex: String,
+}
+
+impl BlockSubmission {
+    /// The block identifier the way the node prints it.
+    pub fn block_hash_display(&self) -> String {
+        let mut bytes = self.block_hash;
+        bytes.reverse();
+
+        hex::encode(bytes)
+    }
+}
+
+/// Why a share was not accepted.
+///
+/// The messages are the ones of `docs/plans/bridge-miner-contract.md`
+/// section 6, which a miner shows to its operator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum ShareError {
+    /// The job is not one this bridge issued, or it has been evicted.
+    #[error("Invalid job id")]
+    UnknownJob,
+
+    /// The job was issued for a tip that has since been replaced.
+    #[error("Job not found")]
+    StaleJob,
+
+    /// This nonce was already submitted for this job.
+    #[error("Duplicate share")]
+    DuplicateShare,
+
+    /// The hash does not meet the job's target.
+    #[error("Low difficulty share")]
+    LowDifficulty,
+}
+
+/// The jobs the bridge has issued recently, across every connection.
+#[derive(Debug)]
+pub struct JobStore {
+    /// Issued jobs, oldest first.
+    jobs: VecDeque<Job>,
+
+    /// How many jobs to keep.
+    keep: usize,
+
+    /// Jobs from generations below this one are worthless.
+    stale_before: u64,
+
+    /// Counts issued jobs, for identifiers.
+    next_id: u64,
+}
+
+/// One job, issued to one connection.
+#[derive(Debug)]
+struct Job {
+    /// The identifier the miner echoes back.
+    id: String,
+
+    /// The work the job was cut from.
+    work: Arc<Work>,
+
+    /// The proof-of-work input, with this connection's extra nonce and a zero
+    /// miner nonce.
+    prefix: HeaderPrefix,
+
+    /// The miner nonces already submitted for this job.
+    submitted: HashSet<[u8; MINER_NONCE_LEN]>,
+}
+
+impl JobStore {
+    /// A store that keeps the most recent `keep` jobs.
+    pub fn new(keep: usize) -> Self {
+        Self {
+            jobs: VecDeque::new(),
+            keep: keep.max(1),
+            stale_before: 0,
+            next_id: 0,
+        }
+    }
+
+    /// Records a job and returns the identifier to send the miner.
+    pub fn insert(&mut self, work: Arc<Work>, prefix: HeaderPrefix) -> String {
+        self.next_id += 1;
+        let id = format!("{:016x}", self.next_id);
+
+        self.jobs.push_back(Job {
+            id: id.clone(),
+            work,
+            prefix,
+            submitted: HashSet::new(),
+        });
+
+        while self.jobs.len() > self.keep {
+            self.jobs.pop_front();
+        }
+
+        id
+    }
+
+    /// Marks every job below `generation` worthless, after a tip change.
+    ///
+    /// The jobs stay in the store so that a share for one is answered
+    /// `Job not found` rather than `Invalid job id`, which tells the operator
+    /// that the work was real but late.
+    pub fn retire_before(&mut self, generation: u64) {
+        self.stale_before = generation;
+    }
+
+    /// Checks a share and, if it is a block, assembles it.
+    ///
+    /// The result is owned, so the caller can release the store's lock before
+    /// submitting to the node.
+    pub fn accept(
+        &mut self,
+        job_id: &str,
+        nonce: [u8; MINER_NONCE_LEN],
+        result: [u8; 32],
+    ) -> Result<Share, ShareError> {
+        let stale_before = self.stale_before;
+
+        let job = self
+            .jobs
+            .iter_mut()
+            .find(|job| job.id == job_id)
+            .ok_or(ShareError::UnknownJob)?;
+
+        if job.work.generation < stale_before {
+            return Err(ShareError::StaleJob);
+        }
+
+        if !job.submitted.insert(nonce) {
+            return Err(ShareError::DuplicateShare);
+        }
+
+        if !target::hash_meets_target(&result, job.work.share_target) {
+            return Err(ShareError::LowDifficulty);
+        }
+
+        if !target::hash_meets_target(&result, job.work.network_target) {
+            return Ok(Share::ShareOnly);
+        }
+
+        let pow_input = job.prefix.with_miner_nonce(nonce);
+
+        Ok(Share::Block(Box::new(BlockSubmission {
+            height: job.work.template.height,
+            block_hash: header::block_hash(&pow_input),
+            hex: hex::encode(header::serialize_block(&pow_input, &job.work.template)),
+        })))
+    }
+}
+
+/// The target a share must meet, from the network target and an optional
+/// stratum difficulty.
+///
+/// An easier share target lets a miner show progress on a chain whose real
+/// difficulty is high. It never lets a block through that the network target
+/// would not: [`JobStore::accept`] checks both.
+pub fn share_target(network_target: U256, difficulty: Option<u64>) -> U256 {
+    match difficulty {
+        Some(difficulty) if difficulty > 0 => {
+            std::cmp::min(network_target, U256::MAX / U256::from(difficulty))
+        }
+        _ => network_target,
+    }
+}

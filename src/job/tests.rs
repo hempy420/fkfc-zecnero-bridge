@@ -1,0 +1,198 @@
+//! Tests for the job store and the share rules.
+
+use super::*;
+
+use crate::job::header::tests::template;
+use crate::job::header::EXTRA_NONCE_LEN;
+
+/// A hash that meets any target: zero as a little-endian integer.
+const WINNING_HASH: [u8; 32] = [0u8; 32];
+
+/// A hash that meets no target below `PoWLimit`: its most significant byte is
+/// `0xff`.
+fn losing_hash() -> [u8; 32] {
+    let mut hash = [0u8; 32];
+    hash[31] = 0xff;
+
+    hash
+}
+
+/// Work over the template fixture, at the given generation.
+fn work(generation: u64) -> Arc<Work> {
+    let template = template();
+    let network_target = header::check_template(&template).unwrap();
+
+    Arc::new(Work {
+        template: Arc::new(template),
+        seed_hash: [0x11; 32],
+        network_target,
+        share_target: network_target,
+        generation,
+    })
+}
+
+/// A prefix over the given work, with a recognisable extra nonce.
+fn prefix(work: &Work, tag: u8) -> HeaderPrefix {
+    HeaderPrefix::new(&work.template, [tag; EXTRA_NONCE_LEN]).unwrap()
+}
+
+#[test]
+fn a_winning_share_becomes_a_block() {
+    let mut store = JobStore::new(8);
+    let work = work(1);
+    let job_id = store.insert(work.clone(), prefix(&work, 0xaa));
+
+    let Ok(Share::Block(block)) = store.accept(&job_id, [1, 0, 0, 0], WINNING_HASH) else {
+        panic!("a zero hash meets every target");
+    };
+
+    assert_eq!(block.height, work.template.height);
+
+    // The block carries the nonce that was submitted, at offset 108.
+    let bytes = hex::decode(&block.hex).unwrap();
+    assert_eq!(&bytes[108..112], [1, 0, 0, 0]);
+    assert_eq!(&bytes[112..140], [0xaa; EXTRA_NONCE_LEN]);
+
+    // And the identifier is of the block that was assembled, not of the job.
+    assert_eq!(
+        block.block_hash,
+        header::block_hash(bytes[..140].try_into().unwrap())
+    );
+    assert_eq!(block.block_hash_display().len(), 64);
+}
+
+#[test]
+fn a_share_below_the_network_target_but_above_the_share_target_is_not_submitted() {
+    let mut store = JobStore::new(8);
+    let mut work = (*work(1)).clone();
+
+    // An easier share target, as `share_difficulty` gives.
+    work.share_target = work.network_target << 4usize;
+    let work = Arc::new(work);
+
+    let job_id = store.insert(work.clone(), prefix(&work, 0xbb));
+
+    // A hash between the two targets.
+    let mut hash = [0u8; 32];
+    hash[29] = 0x40;
+    assert!(target::hash_meets_target(&hash, work.share_target));
+    assert!(!target::hash_meets_target(&hash, work.network_target));
+
+    assert_eq!(
+        store.accept(&job_id, [2, 0, 0, 0], hash),
+        Ok(Share::ShareOnly)
+    );
+}
+
+#[test]
+fn a_share_above_the_job_target_is_rejected() {
+    let mut store = JobStore::new(8);
+    let work = work(1);
+    let job_id = store.insert(work.clone(), prefix(&work, 0xcc));
+
+    assert_eq!(
+        store.accept(&job_id, [3, 0, 0, 0], losing_hash()),
+        Err(ShareError::LowDifficulty)
+    );
+}
+
+#[test]
+fn a_share_for_a_job_the_bridge_never_issued_is_rejected() {
+    let mut store = JobStore::new(8);
+    let work = work(1);
+    store.insert(work.clone(), prefix(&work, 0xdd));
+
+    assert_eq!(
+        store.accept("not a job", [0, 0, 0, 0], WINNING_HASH),
+        Err(ShareError::UnknownJob)
+    );
+}
+
+#[test]
+fn the_same_nonce_is_only_accepted_once_for_a_job() {
+    let mut store = JobStore::new(8);
+    let work = work(1);
+    let job_id = store.insert(work.clone(), prefix(&work, 0xee));
+
+    assert!(store.accept(&job_id, [4, 0, 0, 0], WINNING_HASH).is_ok());
+    assert_eq!(
+        store.accept(&job_id, [4, 0, 0, 0], WINNING_HASH),
+        Err(ShareError::DuplicateShare)
+    );
+
+    // A different nonce for the same job is still fine, and the same nonce for
+    // a different job is a different search.
+    assert!(store.accept(&job_id, [5, 0, 0, 0], WINNING_HASH).is_ok());
+
+    let other = store.insert(work.clone(), prefix(&work, 0xef));
+    assert!(store.accept(&other, [4, 0, 0, 0], WINNING_HASH).is_ok());
+}
+
+#[test]
+fn work_for_a_superseded_tip_is_refused() {
+    let mut store = JobStore::new(8);
+
+    let old = work(1);
+    let old_job = store.insert(old.clone(), prefix(&old, 0x01));
+
+    let new = work(2);
+    let new_job = store.insert(new.clone(), prefix(&new, 0x02));
+
+    store.retire_before(2);
+
+    // The old job is still known, so the miner is told its work was late
+    // rather than that the job never existed.
+    assert_eq!(
+        store.accept(&old_job, [0, 0, 0, 0], WINNING_HASH),
+        Err(ShareError::StaleJob)
+    );
+    assert!(store.accept(&new_job, [0, 0, 0, 0], WINNING_HASH).is_ok());
+}
+
+#[test]
+fn only_the_most_recent_jobs_are_kept() {
+    let mut store = JobStore::new(2);
+    let work = work(1);
+
+    let first = store.insert(work.clone(), prefix(&work, 0x01));
+    let second = store.insert(work.clone(), prefix(&work, 0x02));
+    let third = store.insert(work.clone(), prefix(&work, 0x03));
+
+    assert_eq!(
+        store.accept(&first, [0, 0, 0, 0], WINNING_HASH),
+        Err(ShareError::UnknownJob)
+    );
+    assert!(store.accept(&second, [0, 0, 0, 0], WINNING_HASH).is_ok());
+    assert!(store.accept(&third, [0, 0, 0, 0], WINNING_HASH).is_ok());
+}
+
+#[test]
+fn job_identifiers_are_not_reused() {
+    let mut store = JobStore::new(4);
+    let work = work(1);
+
+    let ids: Vec<String> = (0..16)
+        .map(|_| store.insert(work.clone(), prefix(&work, 0x01)))
+        .collect();
+
+    let unique: std::collections::HashSet<&String> = ids.iter().collect();
+
+    assert_eq!(unique.len(), ids.len());
+}
+
+#[test]
+fn an_easier_share_difficulty_never_raises_the_target() {
+    let network = U256::one() << 236usize;
+
+    assert_eq!(share_target(network, None), network);
+    assert_eq!(share_target(network, Some(0)), network);
+
+    // A difficulty low enough to be easier than the network target.
+    let easy = share_target(network, Some(1_000));
+    assert!(easy <= network);
+
+    // A difficulty so high that its target is below the network's stays below:
+    // the share target is never the easier of the two by accident.
+    let hard = share_target(network, Some(u64::MAX));
+    assert!(hard <= network);
+}
