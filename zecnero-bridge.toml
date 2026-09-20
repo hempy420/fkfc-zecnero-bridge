@@ -1,0 +1,43 @@
+# zecnero-bridge configuration.
+#
+# Every value below is the default. Point a miner at `stratum.listen_addr` with
+# `--algo rx/zecnero`.
+
+[node]
+# The node's JSON-RPC endpoint. Plain HTTP: the bridge does no TLS.
+# Mainnet is 8732, Testnet 18732 (specification section 5.13).
+rpc_url = "http://127.0.0.1:18732"
+
+# Zebra writes `.cookie` into its cache directory when cookie authentication is
+# on, which it is by default. Set this, or rpc_user and rpc_password.
+# cookie_path = "/home/you/.cache/zebra/.cookie"
+# rpc_user = ""
+# rpc_password = ""
+
+timeout_secs = 10
+long_poll_timeout_secs = 120
+
+[mining]
+# Pass the node's longpollid back, so it answers as soon as the tip or the
+# mempool changes instead of on a timer.
+long_poll = true
+
+# How long to wait between templates with long polling off, and the shortest
+# gap between templates with it on.
+poll_interval_secs = 10
+
+# How long to wait after a failed call. The node may be starting or syncing.
+retry_interval_secs = 5
+
+[stratum]
+listen_addr = "127.0.0.1:3333"
+
+# How many recent jobs to keep, across every connection.
+keep_jobs = 32
+
+max_connections = 32
+
+# An easier target to issue jobs at, as a stratum difficulty. Unset means the
+# network target, which is what solo mining wants. Shares that meet only this
+# target are logged and never submitted.
+# share_difficulty = 1000

@@ -8,5 +8,7 @@
 //! The two interfaces are written down in `docs/plans/bridge-node-contract.md`
 //! and `docs/plans/bridge-miner-contract.md`.
 
+pub mod config;
+pub mod error;
 pub mod job;
 pub mod node;
