@@ -178,7 +178,11 @@ async fn a_rejected_proposal_fails_the_template_check() {
     // section 9: if it reported a rejection as success it would certify a
     // header serialization the node will not take.
     let reason = "bad-txnmrklroot";
-    let (node_addr, _submitted) = mock_node_rejecting_proposals(Some(reason)).await;
+    let (node_addr, _submitted) = mock_node_with(MockNodeOptions {
+        rejection: Some(reason),
+        ..MockNodeOptions::default()
+    })
+    .await;
 
     let config = Config {
         node: node_config(node_addr),
@@ -203,6 +207,47 @@ async fn an_accepted_proposal_passes_the_template_check() {
     };
 
     zecnero_bridge::check_template(&config).await.unwrap();
+}
+
+#[tokio::test]
+async fn long_polling_against_a_node_without_a_longpollid_still_paces_itself() {
+    // Without a `longpollid` the node answers at once, so the bridge has to
+    // fall back to the poll interval rather than spinning on it.
+    let (node_addr, _submitted, served) = mock_node_counting_templates(MockNodeOptions {
+        without_long_poll_id: true,
+        ..MockNodeOptions::default()
+    })
+    .await;
+
+    let listen_addr = free_port().await;
+    let config = Config {
+        node: node_config(node_addr),
+        mining: MiningConfig {
+            long_poll: true,
+            poll_interval_secs: 60,
+            retry_interval_secs: 1,
+        },
+        stratum: StratumConfig {
+            listen_addr,
+            ..StratumConfig::default()
+        },
+    };
+
+    tokio::spawn(async move {
+        zecnero_bridge::run(config).await.unwrap();
+    });
+
+    // One template is enough to serve work, and the miner gets it.
+    let mut miner = Miner::connect(listen_addr).await;
+    miner.login().await;
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let asked = served.load(AtomicOrdering::SeqCst);
+    assert!(
+        asked <= 2,
+        "the bridge asked for {asked} templates in half a second",
+    );
 }
 
 /// A scripted miner.
@@ -399,21 +444,44 @@ async fn wait_for_a_block(submitted: &Submitted) -> String {
     panic!("the bridge never submitted a block");
 }
 
+/// The ways a mock node can answer other than the plain one.
+#[derive(Clone, Copy, Default)]
+struct MockNodeOptions {
+    /// The reason proposal mode gives, or `None` to accept the block.
+    rejection: Option<&'static str>,
+
+    /// Whether to leave `longpollid` out of every template, as a node that
+    /// does not long poll does.
+    without_long_poll_id: bool,
+}
+
 /// A node that answers the three calls the bridge makes, and records the
 /// blocks it is given.
 async fn mock_node() -> (SocketAddr, Submitted) {
-    mock_node_rejecting_proposals(None).await
+    mock_node_with(MockNodeOptions::default()).await
 }
 
-/// A node like [`mock_node`], whose proposal mode answers with `rejection`
-/// rather than accepting the block.
-async fn mock_node_rejecting_proposals(rejection: Option<&'static str>) -> (SocketAddr, Submitted) {
+/// A node like [`mock_node`], answering as `options` says.
+///
+/// The counter of templates served is returned so that a test can watch how
+/// often the bridge asks.
+async fn mock_node_with(options: MockNodeOptions) -> (SocketAddr, Submitted) {
+    let (addr, submitted, _) = mock_node_counting_templates(options).await;
+
+    (addr, submitted)
+}
+
+/// A node like [`mock_node_with`], with the count of templates it has served.
+async fn mock_node_counting_templates(
+    options: MockNodeOptions,
+) -> (SocketAddr, Submitted, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let submitted: Submitted = Arc::new(Mutex::new(Vec::new()));
 
     let recorded = submitted.clone();
     let templates = Arc::new(AtomicUsize::new(0));
+    let served = templates.clone();
 
     tokio::spawn(async move {
         loop {
@@ -423,11 +491,11 @@ async fn mock_node_rejecting_proposals(rejection: Option<&'static str>) -> (Sock
 
             let recorded = recorded.clone();
             let templates = templates.clone();
-            tokio::spawn(async move { serve_node(stream, recorded, templates, rejection).await });
+            tokio::spawn(async move { serve_node(stream, recorded, templates, options).await });
         }
     });
 
-    (addr, submitted)
+    (addr, submitted, served)
 }
 
 /// Answers every JSON-RPC request on one connection.
@@ -435,7 +503,7 @@ async fn serve_node(
     mut stream: TcpStream,
     submitted: Submitted,
     templates: Arc<AtomicUsize>,
-    rejection: Option<&'static str>,
+    options: MockNodeOptions,
 ) {
     loop {
         let Some(request) = read_http_request(&mut stream).await else {
@@ -448,7 +516,7 @@ async fn serve_node(
         let result = match method {
             "getblocktemplate" => {
                 if params[0]["mode"] == "proposal" {
-                    match rejection {
+                    match options.rejection {
                         Some(reason) => json!(reason),
                         None => Value::Null,
                     }
@@ -457,6 +525,10 @@ async fn serve_node(
 
                     // The bridge must cope without the M2 seed fields.
                     template.as_object_mut().unwrap().remove("seedhash");
+
+                    if options.without_long_poll_id {
+                        template.as_object_mut().unwrap().remove("longpollid");
+                    }
 
                     // Every template after the first extends a different tip,
                     // so a test can watch the bridge push new work and retire

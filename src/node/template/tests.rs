@@ -92,7 +92,7 @@ fn the_fixture_parses_and_keeps_the_fields_the_bridge_needs() {
     assert_eq!(template.height, 4161);
     assert_eq!(template.bits.0, 0x1e10_0000);
     assert_eq!(template.transactions.len(), 2);
-    assert_eq!(template.size_limit, Some(2_000_000));
+    assert_eq!(template.size_limit, 2_000_000);
     assert_eq!(template.submit_old, Some(true));
     assert!(template.long_poll_id.is_some());
 
@@ -100,6 +100,19 @@ fn the_fixture_parses_and_keeps_the_fields_the_bridge_needs() {
     // absent until M2, and the bridge must cope.
     assert_eq!(template.seed_hash, None);
     assert_eq!(template.seed_height, None);
+}
+
+#[test]
+fn a_template_without_a_size_limit_is_refused() {
+    // Skipping the size check for a node that did not say what its limit is
+    // would hide the one thing the check is for.
+    let mut value: serde_json::Value = serde_json::from_str(TEMPLATE_JSON).unwrap();
+    value.as_object_mut().unwrap().remove("sizelimit");
+
+    let error = serde_json::from_value::<BlockTemplate>(value)
+        .expect_err("a template without a size limit is not usable");
+
+    assert!(error.to_string().contains("sizelimit"), "{error}");
 }
 
 #[test]

@@ -205,12 +205,13 @@ pub fn check_template(template: &BlockTemplate) -> Result<U256, AssemblyError> {
 
     n_time(template)?;
 
-    if let Some(limit) = template.size_limit {
-        let size = block_size(template);
+    let size = block_size(template);
 
-        if size as u64 > limit {
-            return Err(AssemblyError::BlockTooLarge { size, limit });
-        }
+    if size as u64 > template.size_limit {
+        return Err(AssemblyError::BlockTooLarge {
+            size,
+            limit: template.size_limit,
+        });
     }
 
     Ok(expanded)

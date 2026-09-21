@@ -161,6 +161,18 @@ async fn template_task(
             None
         };
 
+        // A node that long polls holds the call open until the template is
+        // stale. One that answers a long poll without a `longpollid` returns
+        // at once, so the bridge has to pace itself or it spins on the node.
+        let unpaced = mining.long_poll && long_poll_id.is_none();
+
+        if unpaced {
+            tracing::warn!(
+                "the node's template has no longpollid, polling every {} seconds instead",
+                mining.poll_interval_secs,
+            );
+        }
+
         match build_work(&node, template, &mut seeds, &stratum, generation + 1).await {
             Ok(work) => {
                 generation += 1;
@@ -194,7 +206,7 @@ async fn template_task(
             }
         }
 
-        if !mining.long_poll || repeated {
+        if !mining.long_poll || repeated || unpaced {
             sleep_secs(mining.poll_interval_secs).await;
         }
     }

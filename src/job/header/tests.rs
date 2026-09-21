@@ -155,7 +155,7 @@ fn check_template_rejects_a_target_that_disagrees_with_nbits() {
 #[test]
 fn check_template_rejects_a_block_over_the_node_s_size_limit() {
     let mut template = template();
-    template.size_limit = Some(100);
+    template.size_limit = 100;
 
     assert!(matches!(
         check_template(&template),

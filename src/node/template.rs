@@ -211,8 +211,12 @@ pub struct BlockTemplate {
     pub height: u32,
 
     /// The largest block the node will accept, in bytes.
+    ///
+    /// Required: without it the bridge would assemble blocks it cannot know
+    /// the node will take, so a template that omits it is not a template the
+    /// bridge can use (`docs/plans/bridge-node-contract.md` section 2).
     #[serde(rename = "sizelimit")]
-    pub size_limit: Option<u64>,
+    pub size_limit: u64,
 
     /// Whether work issued from the previous template is still worth
     /// submitting.
