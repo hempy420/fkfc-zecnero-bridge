@@ -29,6 +29,9 @@ pub mod job;
 pub mod node;
 pub mod stratum;
 
+#[cfg(test)]
+mod tests;
+
 /// Runs the bridge until it is interrupted, or until the listener or the
 /// template task stops.
 ///
@@ -219,11 +222,15 @@ async fn build_work(
 
 /// The RandomX key for a template's height (specification section 5.4.2).
 ///
-/// The node's own `seedhash` is used when it has one. Otherwise the key comes
-/// from `getblockhash`, reversed into the order RandomX consumes, and is cached
-/// by seed height: the seed block is at least 64 blocks below the tip and the
-/// reorganization limit of specification section 8.1 is 20, so a cached key can
-/// never be replaced.
+/// The node's own `seedhash` is used when it has one, after its `seedheight` is
+/// checked against `s(h)`. Otherwise the key comes from `getblockhash`,
+/// reversed into the order RandomX consumes, and is cached by seed height: the
+/// seed block is at least 64 blocks below the tip and the reorganization limit
+/// of specification section 8.1 is 20, so a cached key can never be replaced.
+///
+/// A node that disagrees about either the seed height or the key is refused
+/// rather than followed. Mining under the wrong key produces a miner that runs
+/// and never lands a block, which no other part of the system would report.
 async fn seed_hash(
     node: &NodeClient,
     template: &BlockTemplate,
@@ -233,16 +240,32 @@ async fn seed_hash(
 
     if let Some(node_height) = template.seed_height {
         if node_height != height {
-            tracing::warn!(
-                node = node_height,
-                bridge = height,
-                block = template.height,
-                "the node's seed height disagrees with specification section 5.4.2",
-            );
+            return Err(BridgeError::SeedHeightMismatch {
+                block: template.height,
+                node: node_height,
+                bridge: height,
+            });
         }
     }
 
     if let Some(seed_hash) = template.seed_hash {
+        // A key is fixed for its whole epoch and cached here for as long as
+        // the bridge runs, so a second, different key for one seed height is
+        // the node contradicting itself rather than a reorganization.
+        match seeds.get(&height) {
+            Some(cached) if *cached != seed_hash.0 => {
+                return Err(BridgeError::SeedHashMismatch {
+                    height,
+                    cached: hex::encode(cached),
+                    template: hex::encode(seed_hash.0),
+                })
+            }
+            Some(_) => {}
+            None => {
+                seeds.insert(height, seed_hash.0);
+            }
+        }
+
         return Ok(seed_hash.0);
     }
 

@@ -26,6 +26,35 @@ pub enum BridgeError {
     #[error("the node rejected the proposed block: {0}")]
     ProposalRejected(String),
 
+    /// The node's `seedheight` is not the seed height `s(h)` of specification
+    /// section 5.4.2 for the block it issued a template for.
+    #[error(
+        "the node says the RandomX key for block {block} is the block at height {node}, \
+         but specification section 5.4.2 says {bridge}"
+    )]
+    SeedHeightMismatch {
+        /// The height of the block the template is for.
+        block: u32,
+        /// The seed height the node sent.
+        node: u32,
+        /// The seed height of specification section 5.4.2.
+        bridge: u32,
+    },
+
+    /// The node gave a RandomX key for a seed height it had already answered
+    /// differently, so one of the two keys is wrong.
+    #[error(
+        "the node gave two RandomX keys for seed height {height}: {cached} and now {template}"
+    )]
+    SeedHashMismatch {
+        /// The seed height both keys are for.
+        height: u32,
+        /// The key the bridge already had, in the order RandomX consumes.
+        cached: String,
+        /// The key this template carries, in the same order.
+        template: String,
+    },
+
     /// The task that keeps the current work up to date stopped, so the bridge
     /// would serve the same template until it was restarted.
     #[error("the template task stopped, so there is no new work to serve")]
