@@ -4,20 +4,49 @@ use super::*;
 
 use crate::job::header::tests::{template, TEMPLATE_JSON};
 
-#[test]
-fn seed_heights_match_the_specification_table() {
-    // The rows of specification section 5.4.2.
-    for (height, expected) in [
-        (1, 0),
-        (2112, 0),
-        (2113, 2048),
-        (4160, 2048),
-        (4161, 4096),
-        (6209, 6144),
-    ] {
-        assert_eq!(seed_height(height), expected, "at height {height}");
-    }
+// One test per row of the table of specification section 5.4.2, rather than
+// one loop over all of them: a loop stops at the first row that breaks, and
+// the rule these rows spell out has been written down wrongly more than once.
 
+#[test]
+fn the_seed_height_of_the_genesis_block_is_0() {
+    assert_eq!(seed_height(0), 0);
+}
+
+#[test]
+fn the_seed_height_of_block_1_is_0() {
+    assert_eq!(seed_height(1), 0);
+}
+
+#[test]
+fn the_seed_height_of_block_2112_is_0() {
+    // The last height of the first epoch: `h <= E + L`, so still the genesis
+    // block's hash, and not the all-zero key, which is height 0's alone.
+    assert_eq!(seed_height(2112), 0);
+}
+
+#[test]
+fn the_seed_height_of_block_2113_is_2048() {
+    assert_eq!(seed_height(2113), 2048);
+}
+
+#[test]
+fn the_seed_height_of_block_4160_is_2048() {
+    assert_eq!(seed_height(4160), 2048);
+}
+
+#[test]
+fn the_seed_height_of_block_4161_is_4096() {
+    assert_eq!(seed_height(4161), 4096);
+}
+
+#[test]
+fn the_seed_height_of_block_6209_is_6144() {
+    assert_eq!(seed_height(6209), 6144);
+}
+
+#[test]
+fn a_seed_block_is_never_less_than_64_below_the_block_it_keys() {
     // The key changes every 2048 blocks and is fixed 64 blocks before its
     // first use, so the seed block is never less than 64 below the tip the
     // template extends. That is what makes caching it safe under the
