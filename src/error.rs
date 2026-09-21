@@ -41,17 +41,19 @@ pub enum BridgeError {
         bridge: u32,
     },
 
-    /// The node gave a RandomX key for a seed height it had already answered
-    /// differently, so one of the two keys is wrong.
+    /// The node's `seedhash` is not the hash of the block at its seed height,
+    /// so it is not the RandomX key of specification section 5.4.2.
     #[error(
-        "the node gave two RandomX keys for seed height {height}: {cached} and now {template}"
+        "the node's RandomX key for seed height {height} is {template}, \
+         but the block at that height hashes to {block_hash}"
     )]
     SeedHashMismatch {
         /// The seed height both keys are for.
         height: u32,
-        /// The key the bridge already had, in the order RandomX consumes.
-        cached: String,
-        /// The key this template carries, in the same order.
+        /// The hash of the block at that height, in the order RandomX
+        /// consumes it, which is what `getblockhash` prints reversed.
+        block_hash: String,
+        /// The key the template carries, in the same order.
         template: String,
     },
 

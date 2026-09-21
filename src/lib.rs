@@ -234,11 +234,11 @@ async fn build_work(
 
 /// The RandomX key for a template's height (specification section 5.4.2).
 ///
-/// The node's own `seedhash` is used when it has one, after its `seedheight` is
-/// checked against `s(h)`. Otherwise the key comes from `getblockhash`,
-/// reversed into the order RandomX consumes, and is cached by seed height: the
-/// seed block is at least 64 blocks below the tip and the reorganization limit
-/// of specification section 8.1 is 20, so a cached key can never be replaced.
+/// The key is the hash of the block at `s(height)`, so the chain is what says
+/// whether a key is right. The node's own `seedhash` is checked against that
+/// block's hash and used once it agrees; without a `seedhash` the block's hash
+/// is the key. While `getblockhash` fails, the node's key is used unchecked and
+/// the check is retried on every template until the call answers.
 ///
 /// A node that disagrees about either the seed height or the key is refused
 /// rather than followed. Mining under the wrong key produces a miner that runs
@@ -260,27 +260,50 @@ async fn seed_hash(
         }
     }
 
-    if let Some(seed_hash) = template.seed_hash {
-        // A key is fixed for its whole epoch and cached here for as long as
-        // the bridge runs, so a second, different key for one seed height is
-        // the node contradicting itself rather than a reorganization.
-        match seeds.get(&height) {
-            Some(cached) if *cached != seed_hash.0 => {
-                return Err(BridgeError::SeedHashMismatch {
-                    height,
-                    cached: hex::encode(cached),
-                    template: hex::encode(seed_hash.0),
-                })
-            }
-            Some(_) => {}
-            None => {
-                seeds.insert(height, seed_hash.0);
-            }
-        }
+    let Some(seed_hash) = template.seed_hash else {
+        return block_key(node, height, seeds).await;
+    };
 
-        return Ok(seed_hash.0);
+    // A node that is consistently wrong contradicts nothing: one that sends
+    // the key in display order sends the same wrong key every time. Only the
+    // block it must be the hash of can tell the two apart.
+    let key = match block_key(node, height, seeds).await {
+        Ok(key) => key,
+        Err(error) => {
+            // Deliberately not fail-closed: a `getblockhash` outage must not
+            // stop a bridge that is mining, even though it means trusting a
+            // key nothing has checked until the call works again.
+            tracing::warn!(
+                %error,
+                seed_height = height,
+                "could not check the node's RandomX key against the chain, using it unchecked",
+            );
+
+            return Ok(seed_hash.0);
+        }
+    };
+
+    if key != seed_hash.0 {
+        return Err(BridgeError::SeedHashMismatch {
+            height,
+            block_hash: hex::encode(key),
+            template: hex::encode(seed_hash.0),
+        });
     }
 
+    Ok(seed_hash.0)
+}
+
+/// The hash of the block at `height`, in the order RandomX consumes it.
+///
+/// Cached by seed height, so the node is asked once per epoch: the seed block
+/// is at least 64 blocks below the tip and the reorganization limit of
+/// specification section 8.1 is 20, so a cached hash can never be replaced.
+async fn block_key(
+    node: &NodeClient,
+    height: u32,
+    seeds: &mut HashMap<u32, [u8; 32]>,
+) -> Result<[u8; 32], BridgeError> {
     if let Some(seed_hash) = seeds.get(&height) {
         return Ok(*seed_hash);
     }

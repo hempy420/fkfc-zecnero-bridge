@@ -213,7 +213,7 @@ async fn an_accepted_proposal_passes_the_template_check() {
 async fn long_polling_against_a_node_without_a_longpollid_still_paces_itself() {
     // Without a `longpollid` the node answers at once, so the bridge has to
     // fall back to the poll interval rather than spinning on it.
-    let (node_addr, _submitted, served) = mock_node_counting_templates(MockNodeOptions {
+    let (node_addr, _submitted, counts) = mock_node_counting(MockNodeOptions {
         without_long_poll_id: true,
         ..MockNodeOptions::default()
     })
@@ -243,11 +243,105 @@ async fn long_polling_against_a_node_without_a_longpollid_still_paces_itself() {
 
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    let asked = served.load(AtomicOrdering::SeqCst);
+    let asked = counts.templates();
     assert!(
         asked <= 2,
         "the bridge asked for {asked} templates in half a second",
     );
+}
+
+#[tokio::test]
+async fn a_node_whose_seedhash_is_byte_reversed_is_refused() {
+    // The failure the cross-check exists for: the node sends the seed block's
+    // hash in display order, the same in every template, so it never
+    // contradicts itself. Only the chain shows the key is wrong.
+    let (node_addr, _submitted, counts) = mock_node_counting(MockNodeOptions {
+        seed_hash: SeedHashAnswer::Reversed,
+        ..MockNodeOptions::default()
+    })
+    .await;
+    let stratum_addr = bridge_polling_every(node_addr, 1).await;
+
+    // Several templates, each one refused, and each one the same wrong key.
+    counts.wait_for_templates(3).await;
+
+    let mut miner = Miner::connect(stratum_addr).await;
+    let job = miner.try_login().await;
+
+    assert!(job.is_none(), "work issued under a reversed key: {job:?}");
+
+    // The chain was asked once, and its answer, not the node's, is what every
+    // later template was held to.
+    assert_eq!(counts.block_hashes(), 1);
+}
+
+#[tokio::test]
+async fn a_node_whose_seedhash_is_some_other_key_is_refused() {
+    let (node_addr, _submitted, counts) = mock_node_counting(MockNodeOptions {
+        seed_hash: SeedHashAnswer::Wrong,
+        ..MockNodeOptions::default()
+    })
+    .await;
+    let stratum_addr = bridge_polling_every(node_addr, 1).await;
+
+    counts.wait_for_templates(2).await;
+
+    let mut miner = Miner::connect(stratum_addr).await;
+    let job = miner.try_login().await;
+
+    assert!(job.is_none(), "work issued under a wrong key: {job:?}");
+    assert_eq!(counts.block_hashes(), 1);
+}
+
+#[tokio::test]
+async fn a_correct_seedhash_is_checked_once_per_epoch() {
+    let (node_addr, _submitted, counts) = mock_node_counting(MockNodeOptions {
+        seed_hash: SeedHashAnswer::Correct,
+        ..MockNodeOptions::default()
+    })
+    .await;
+    let stratum_addr = bridge_polling_every(node_addr, 1).await;
+
+    let mut miner = Miner::connect(stratum_addr).await;
+    let first = miner.login().await;
+
+    let mut key = hex::decode(SEED_BLOCK_HASH_DISPLAY).unwrap();
+    key.reverse();
+    assert_eq!(first["seed_hash"], hex::encode(&key));
+    assert_eq!(first["height"], 4161);
+
+    // The next template is for another height in the same epoch. Its job
+    // arriving means the bridge has checked its key, from the cache.
+    let second = miner.next_job().await;
+
+    assert_eq!(second["height"], 4162);
+    assert_eq!(second["seed_hash"], hex::encode(&key));
+    assert_eq!(
+        counts.block_hashes(),
+        1,
+        "one getblockhash per seed epoch, none per template",
+    );
+}
+
+#[tokio::test]
+async fn a_cross_check_the_node_cannot_answer_still_issues_work() {
+    // The policy chosen over failing closed: a `getblockhash` outage must not
+    // stop mining, so the node's key is used unchecked. The key here is the
+    // reversed one, to show that it really is used as sent rather than
+    // corrected or dropped.
+    let (node_addr, _submitted, counts) = mock_node_counting(MockNodeOptions {
+        seed_hash: SeedHashAnswer::Reversed,
+        block_hash_fails: true,
+        ..MockNodeOptions::default()
+    })
+    .await;
+    let stratum_addr = bridge(node_addr).await;
+
+    let mut miner = Miner::connect(stratum_addr).await;
+    let job = miner.login().await;
+
+    assert_eq!(job["seed_hash"], SEED_BLOCK_HASH_DISPLAY);
+    assert!(counts.block_hashes() >= 1, "the check was attempted");
 }
 
 /// A scripted miner.
@@ -284,6 +378,21 @@ impl Miner {
         }
 
         panic!("the bridge never accepted a connection");
+    }
+
+    /// Logs in once and returns the job, or `None` if the bridge has no work.
+    async fn try_login(&mut self) -> Option<Value> {
+        let reply = self
+            .call(
+                "login",
+                json!({"login": "zecnero", "pass": "x", "agent": "XMRig/6.26.0"}),
+            )
+            .await;
+
+        reply["result"]["job"]
+            .as_object()
+            .cloned()
+            .map(Value::Object)
     }
 
     /// Logs in and returns the first job, waiting for the bridge to have work.
@@ -444,6 +553,27 @@ async fn wait_for_a_block(submitted: &Submitted) -> String {
     panic!("the bridge never submitted a block");
 }
 
+/// What a mock node puts in a template's `seedhash`.
+#[derive(Clone, Copy, Default)]
+enum SeedHashAnswer {
+    /// No `seedhash` at all, as a node before M2 sends.
+    #[default]
+    Absent,
+
+    /// The key of `docs/plans/bridge-node-contract.md` section 3: the seed
+    /// block's hash in the order RandomX consumes, which is the reverse of what
+    /// `getblockhash` prints.
+    Correct,
+
+    /// The seed block's hash as `getblockhash` prints it, which is the same key
+    /// byte-reversed. The same wrong key in every template, so the node never
+    /// contradicts itself.
+    Reversed,
+
+    /// A key that is not the seed block's hash in either order.
+    Wrong,
+}
+
 /// The ways a mock node can answer other than the plain one.
 #[derive(Clone, Copy, Default)]
 struct MockNodeOptions {
@@ -453,6 +583,47 @@ struct MockNodeOptions {
     /// Whether to leave `longpollid` out of every template, as a node that
     /// does not long poll does.
     without_long_poll_id: bool,
+
+    /// What every template carries as its `seedhash`.
+    seed_hash: SeedHashAnswer,
+
+    /// Whether `getblockhash` fails, as it does while the node is unwell.
+    block_hash_fails: bool,
+}
+
+/// How often a mock node has answered the calls a test watches.
+#[derive(Clone, Default)]
+struct Counts {
+    /// Templates served in template mode.
+    templates: Arc<AtomicUsize>,
+
+    /// `getblockhash` calls, answered or failed.
+    block_hashes: Arc<AtomicUsize>,
+}
+
+impl Counts {
+    /// Templates served so far.
+    fn templates(&self) -> usize {
+        self.templates.load(AtomicOrdering::SeqCst)
+    }
+
+    /// `getblockhash` calls so far.
+    fn block_hashes(&self) -> usize {
+        self.block_hashes.load(AtomicOrdering::SeqCst)
+    }
+
+    /// Waits for the node to have served `count` templates.
+    async fn wait_for_templates(&self, count: usize) {
+        for _ in 0..300 {
+            if self.templates() >= count {
+                return;
+            }
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        panic!("the bridge never asked for {count} templates");
+    }
 }
 
 /// A node that answers the three calls the bridge makes, and records the
@@ -462,26 +633,22 @@ async fn mock_node() -> (SocketAddr, Submitted) {
 }
 
 /// A node like [`mock_node`], answering as `options` says.
-///
-/// The counter of templates served is returned so that a test can watch how
-/// often the bridge asks.
 async fn mock_node_with(options: MockNodeOptions) -> (SocketAddr, Submitted) {
-    let (addr, submitted, _) = mock_node_counting_templates(options).await;
+    let (addr, submitted, _) = mock_node_counting(options).await;
 
     (addr, submitted)
 }
 
-/// A node like [`mock_node_with`], with the count of templates it has served.
-async fn mock_node_counting_templates(
-    options: MockNodeOptions,
-) -> (SocketAddr, Submitted, Arc<AtomicUsize>) {
+/// A node like [`mock_node_with`], with counts of the calls it has answered,
+/// so that a test can watch how often the bridge asks.
+async fn mock_node_counting(options: MockNodeOptions) -> (SocketAddr, Submitted, Counts) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let submitted: Submitted = Arc::new(Mutex::new(Vec::new()));
 
     let recorded = submitted.clone();
-    let templates = Arc::new(AtomicUsize::new(0));
-    let served = templates.clone();
+    let counts = Counts::default();
+    let served = counts.clone();
 
     tokio::spawn(async move {
         loop {
@@ -490,8 +657,8 @@ async fn mock_node_counting_templates(
             };
 
             let recorded = recorded.clone();
-            let templates = templates.clone();
-            tokio::spawn(async move { serve_node(stream, recorded, templates, options).await });
+            let counts = counts.clone();
+            tokio::spawn(async move { serve_node(stream, recorded, counts, options).await });
         }
     });
 
@@ -502,7 +669,7 @@ async fn mock_node_counting_templates(
 async fn serve_node(
     mut stream: TcpStream,
     submitted: Submitted,
-    templates: Arc<AtomicUsize>,
+    counts: Counts,
     options: MockNodeOptions,
 ) {
     loop {
@@ -512,6 +679,7 @@ async fn serve_node(
 
         let method = request["method"].as_str().unwrap_or_default();
         let params = &request["params"];
+        let mut error = Value::Null;
 
         let result = match method {
             "getblocktemplate" => {
@@ -526,17 +694,31 @@ async fn serve_node(
                     // The bridge must cope without the M2 seed fields.
                     template.as_object_mut().unwrap().remove("seedhash");
 
+                    let mut key = hex::decode(SEED_BLOCK_HASH_DISPLAY).unwrap();
+                    key.reverse();
+
+                    match options.seed_hash {
+                        SeedHashAnswer::Absent => {}
+                        SeedHashAnswer::Correct => template["seedhash"] = json!(hex::encode(&key)),
+                        SeedHashAnswer::Reversed => {
+                            template["seedhash"] = json!(SEED_BLOCK_HASH_DISPLAY)
+                        }
+                        SeedHashAnswer::Wrong => template["seedhash"] = json!("ab".repeat(32)),
+                    }
+
                     if options.without_long_poll_id {
                         template.as_object_mut().unwrap().remove("longpollid");
                     }
 
                     // Every template after the first extends a different tip,
-                    // so a test can watch the bridge push new work and retire
-                    // the old.
-                    let served = templates.fetch_add(1, AtomicOrdering::SeqCst);
+                    // one block higher, so a test can watch the bridge push new
+                    // work and retire the old. Heights up to 6208 stay in the
+                    // epoch keyed by the block at 4096.
+                    let served = counts.templates.fetch_add(1, AtomicOrdering::SeqCst);
 
                     if served > 0 {
                         template["previousblockhash"] = json!(format!("{served:064x}"));
+                        template["height"] = json!(4161 + served);
                     }
 
                     template
@@ -544,8 +726,14 @@ async fn serve_node(
             }
             "getblockhash" => {
                 assert_eq!(params[0], 4096, "the seed height of 4161");
+                counts.block_hashes.fetch_add(1, AtomicOrdering::SeqCst);
 
-                json!(SEED_BLOCK_HASH_DISPLAY)
+                if options.block_hash_fails {
+                    error = json!({ "code": -8, "message": "Block height out of range" });
+                    Value::Null
+                } else {
+                    json!(SEED_BLOCK_HASH_DISPLAY)
+                }
             }
             "submitblock" => {
                 submitted
@@ -561,7 +749,7 @@ async fn serve_node(
         let body = json!({
             "jsonrpc": "2.0",
             "id": request["id"],
-            "error": Value::Null,
+            "error": error,
             "result": result,
         })
         .to_string();
