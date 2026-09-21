@@ -172,6 +172,39 @@ async fn a_new_tip_pushes_a_job_and_retires_the_old_one() {
     wait_for_a_block(&submitted).await;
 }
 
+#[tokio::test]
+async fn a_rejected_proposal_fails_the_template_check() {
+    // `--check-template` is the gate of `docs/plans/bridge-node-contract.md`
+    // section 9: if it reported a rejection as success it would certify a
+    // header serialization the node will not take.
+    let reason = "bad-txnmrklroot";
+    let (node_addr, _submitted) = mock_node_rejecting_proposals(Some(reason)).await;
+
+    let config = Config {
+        node: node_config(node_addr),
+        ..Config::default()
+    };
+
+    let error = zecnero_bridge::check_template(&config)
+        .await
+        .expect_err("a rejected proposal is not a successful check");
+
+    // The operator has to be able to read why the node refused the block.
+    assert!(error.to_string().contains(reason), "{error}");
+}
+
+#[tokio::test]
+async fn an_accepted_proposal_passes_the_template_check() {
+    let (node_addr, _submitted) = mock_node().await;
+
+    let config = Config {
+        node: node_config(node_addr),
+        ..Config::default()
+    };
+
+    zecnero_bridge::check_template(&config).await.unwrap();
+}
+
 /// A scripted miner.
 struct Miner {
     /// Lines from the bridge.
@@ -314,13 +347,7 @@ async fn bridge_polling_every(node_addr: SocketAddr, poll_interval_secs: u64) ->
     let listen_addr = free_port().await;
 
     let config = Config {
-        node: NodeConfig {
-            rpc_url: format!("http://{node_addr}"),
-            rpc_user: Some("zecnero".to_string()),
-            rpc_password: Some("test".to_string()),
-            timeout_secs: 5,
-            ..NodeConfig::default()
-        },
+        node: node_config(node_addr),
         mining: MiningConfig {
             long_poll: false,
             poll_interval_secs,
@@ -337,6 +364,17 @@ async fn bridge_polling_every(node_addr: SocketAddr, poll_interval_secs: u64) ->
     });
 
     listen_addr
+}
+
+/// How to reach a mock node.
+fn node_config(node_addr: SocketAddr) -> NodeConfig {
+    NodeConfig {
+        rpc_url: format!("http://{node_addr}"),
+        rpc_user: Some("zecnero".to_string()),
+        rpc_password: Some("test".to_string()),
+        timeout_secs: 5,
+        ..NodeConfig::default()
+    }
 }
 
 /// A port nothing is listening on.
@@ -364,6 +402,12 @@ async fn wait_for_a_block(submitted: &Submitted) -> String {
 /// A node that answers the three calls the bridge makes, and records the
 /// blocks it is given.
 async fn mock_node() -> (SocketAddr, Submitted) {
+    mock_node_rejecting_proposals(None).await
+}
+
+/// A node like [`mock_node`], whose proposal mode answers with `rejection`
+/// rather than accepting the block.
+async fn mock_node_rejecting_proposals(rejection: Option<&'static str>) -> (SocketAddr, Submitted) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let submitted: Submitted = Arc::new(Mutex::new(Vec::new()));
@@ -379,7 +423,7 @@ async fn mock_node() -> (SocketAddr, Submitted) {
 
             let recorded = recorded.clone();
             let templates = templates.clone();
-            tokio::spawn(async move { serve_node(stream, recorded, templates).await });
+            tokio::spawn(async move { serve_node(stream, recorded, templates, rejection).await });
         }
     });
 
@@ -387,7 +431,12 @@ async fn mock_node() -> (SocketAddr, Submitted) {
 }
 
 /// Answers every JSON-RPC request on one connection.
-async fn serve_node(mut stream: TcpStream, submitted: Submitted, templates: Arc<AtomicUsize>) {
+async fn serve_node(
+    mut stream: TcpStream,
+    submitted: Submitted,
+    templates: Arc<AtomicUsize>,
+    rejection: Option<&'static str>,
+) {
     loop {
         let Some(request) = read_http_request(&mut stream).await else {
             return;
@@ -399,7 +448,10 @@ async fn serve_node(mut stream: TcpStream, submitted: Submitted, templates: Arc<
         let result = match method {
             "getblocktemplate" => {
                 if params[0]["mode"] == "proposal" {
-                    Value::Null
+                    match rejection {
+                        Some(reason) => json!(reason),
+                        None => Value::Null,
+                    }
                 } else {
                     let mut template: Value = serde_json::from_str(TEMPLATE_JSON).unwrap();
 

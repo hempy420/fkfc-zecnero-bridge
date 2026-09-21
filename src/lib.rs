@@ -69,6 +69,10 @@ pub async fn run(config: Config) -> Result<(), BridgeError> {
 /// Proposal mode does not check proof of work, so this tests the bridge's
 /// header serialization against the node's without any mining. See
 /// `docs/plans/bridge-node-contract.md` section 9.
+///
+/// A rejection is an error, so that the check can gate the work it is meant to
+/// gate: the node's reason is logged and carried in
+/// [`BridgeError::ProposalRejected`], and the binary exits non-zero.
 pub async fn check_template(config: &Config) -> Result<(), BridgeError> {
     let node = NodeClient::new(&config.node)?;
     let template = node.block_template(None).await?;
@@ -100,7 +104,7 @@ pub async fn check_template(config: &Config) -> Result<(), BridgeError> {
         }
         ProposalOutcome::Rejected(reason) => {
             tracing::error!(%reason, "the node rejected the proposal");
-            Ok(())
+            Err(BridgeError::ProposalRejected(reason))
         }
     }
 }

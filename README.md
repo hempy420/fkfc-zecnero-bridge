@@ -38,6 +38,9 @@ This fetches one template, assembles the block, and asks the node whether the
 block is well formed. Proposal mode does not check proof of work, so this tests
 the bridge's header serialization against the node's with no RandomX involved.
 
+It exits zero only when the node accepts the block. A rejection is logged with
+the node's own reason and exits non-zero, so the check can gate a build.
+
 ## What it does not do
 
 - It never builds, edits, or reorders a transaction. The coinbase the node puts

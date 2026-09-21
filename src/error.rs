@@ -21,6 +21,11 @@ pub enum BridgeError {
     #[error(transparent)]
     Assembly(#[from] AssemblyError),
 
+    /// The node rejected the block that `--check-template` proposed
+    /// (`docs/plans/bridge-node-contract.md` section 9).
+    #[error("the node rejected the proposed block: {0}")]
+    ProposalRejected(String),
+
     /// The stratum listener could not be bound, or a connection failed in a
     /// way that is not the miner's fault.
     #[error("{0}")]
