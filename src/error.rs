@@ -26,6 +26,11 @@ pub enum BridgeError {
     #[error("the node rejected the proposed block: {0}")]
     ProposalRejected(String),
 
+    /// The task that keeps the current work up to date stopped, so the bridge
+    /// would serve the same template until it was restarted.
+    #[error("the template task stopped, so there is no new work to serve")]
+    TemplateTaskStopped,
+
     /// The stratum listener could not be bound, or a connection failed in a
     /// way that is not the miner's fault.
     #[error("{0}")]

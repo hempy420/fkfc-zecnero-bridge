@@ -29,7 +29,11 @@ pub mod job;
 pub mod node;
 pub mod stratum;
 
-/// Runs the bridge until it is interrupted or the listener fails.
+/// Runs the bridge until it is interrupted, or until the listener or the
+/// template task stops.
+///
+/// Only an interrupt is a success. Everything else is an error, so that a
+/// process supervisor restarts a bridge that can no longer do its job.
 pub async fn run(config: Config) -> Result<(), BridgeError> {
     let node = Arc::new(NodeClient::new(&config.node)?);
     let store = Arc::new(Mutex::new(JobStore::new(config.stratum.keep_jobs)));
@@ -53,7 +57,16 @@ pub async fn run(config: Config) -> Result<(), BridgeError> {
 
     tokio::select! {
         result = stratum::serve(listener, server) => result?,
-        _ = templates => tracing::error!("the template task stopped"),
+        result = templates => {
+            if let Err(error) = result {
+                tracing::error!(%error, "the template task panicked");
+            }
+
+            // A bridge without a template task serves the work it already has
+            // and nothing else, which a supervisor started with
+            // `Restart=on-failure` only notices if this is a failure.
+            return Err(BridgeError::TemplateTaskStopped);
+        }
         result = tokio::signal::ctrl_c() => {
             result?;
             tracing::info!("interrupted, shutting down");
