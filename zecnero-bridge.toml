@@ -4,6 +4,12 @@
 # `--algo rx/zecnero`.
 
 [node]
+# The network the node is on: Mainnet, Testnet or Regtest. It fixes the
+# proof-of-work limit a template is held to. Regtest's is far above the
+# PoWLimit of specification section 5.2, so a Regtest node needs this set or
+# every one of its templates is refused.
+network = "Mainnet"
+
 # The node's JSON-RPC endpoint. Plain HTTP: the bridge does no TLS.
 # Mainnet is 8732, Testnet 18732 (specification section 5.13).
 rpc_url = "http://127.0.0.1:18732"

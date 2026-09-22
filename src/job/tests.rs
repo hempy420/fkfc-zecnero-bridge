@@ -2,6 +2,7 @@
 
 use super::*;
 
+use crate::config::Network;
 use crate::job::header::tests::template;
 use crate::job::header::EXTRA_NONCE_LEN;
 
@@ -20,7 +21,7 @@ fn losing_hash() -> [u8; 32] {
 /// Work over the template fixture, at the given generation.
 fn work(generation: u64) -> Arc<Work> {
     let template = template();
-    let network_target = header::check_template(&template).unwrap();
+    let network_target = header::check_template(&template, Network::Mainnet).unwrap();
 
     Arc::new(Work {
         template: Arc::new(template),

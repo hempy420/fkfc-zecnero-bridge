@@ -12,9 +12,12 @@ fn spec_compact_values_expand() {
     // Specification section 5.5.1, note: ToCompact(GenesisTarget) = 0x1e100000
     // and ToCompact(PoWLimit) = 0x1f07ffff, the second slightly below PoWLimit
     // because the compact form discards low bits.
-    assert_eq!(to_target(0x1e10_0000).unwrap(), genesis_target());
+    assert_eq!(
+        to_target(0x1e10_0000, Network::Mainnet).unwrap(),
+        genesis_target()
+    );
 
-    let pow_limit_compact = to_target(0x1f07_ffff).unwrap();
+    let pow_limit_compact = to_target(0x1f07_ffff, Network::Mainnet).unwrap();
     assert_eq!(pow_limit_compact, U256::from(0x0007_ffffu32) << 224usize);
     assert!(pow_limit_compact < pow_limit());
     assert!(pow_limit_compact > pow_limit() - (U256::one() << 225usize));
@@ -23,46 +26,130 @@ fn spec_compact_values_expand() {
 #[test]
 fn small_exponents_shift_right() {
     // The `s <= 3` branch of specification section 5.5.1.
-    assert_eq!(to_target(0x0112_3456).unwrap(), U256::from(0x12u32));
-    assert_eq!(to_target(0x0200_8000).unwrap(), U256::from(0x80u32));
-    assert_eq!(to_target(0x0312_3456).unwrap(), U256::from(0x0012_3456u32));
-    assert_eq!(to_target(0x0400_1234).unwrap(), U256::from(0x0012_3400u32));
+    assert_eq!(
+        to_target(0x0112_3456, Network::Mainnet).unwrap(),
+        U256::from(0x12u32)
+    );
+    assert_eq!(
+        to_target(0x0200_8000, Network::Mainnet).unwrap(),
+        U256::from(0x80u32)
+    );
+    assert_eq!(
+        to_target(0x0312_3456, Network::Mainnet).unwrap(),
+        U256::from(0x0012_3456u32)
+    );
+    assert_eq!(
+        to_target(0x0400_1234, Network::Mainnet).unwrap(),
+        U256::from(0x0012_3400u32)
+    );
 }
 
 #[test]
 fn sign_bit_is_rejected_not_masked() {
     // Bit 23 set. Masking it away would give 0x123456 << 8 instead of an error.
     assert_eq!(
-        to_target(0x0492_3456),
+        to_target(0x0492_3456, Network::Mainnet),
         Err(TargetError::SignBitSet(0x0492_3456))
     );
 }
 
 #[test]
 fn zero_targets_are_rejected() {
-    assert_eq!(to_target(0x0000_0000), Err(TargetError::Zero(0x0000_0000)));
-    assert_eq!(to_target(0x0100_0000), Err(TargetError::Zero(0x0100_0000)));
+    assert_eq!(
+        to_target(0x0000_0000, Network::Mainnet),
+        Err(TargetError::Zero(0x0000_0000))
+    );
+    assert_eq!(
+        to_target(0x0100_0000, Network::Mainnet),
+        Err(TargetError::Zero(0x0100_0000))
+    );
 
     // A mantissa shifted entirely off the bottom by the `s <= 3` branch.
-    assert_eq!(to_target(0x0000_00ff), Err(TargetError::Zero(0x0000_00ff)));
+    assert_eq!(
+        to_target(0x0000_00ff, Network::Mainnet),
+        Err(TargetError::Zero(0x0000_00ff))
+    );
 }
 
 #[test]
 fn targets_above_pow_limit_are_rejected() {
     // One bit of mantissa more than 0x1f07ffff, which is about 2^247.
     assert_eq!(
-        to_target(0x1f7f_ffff),
+        to_target(0x1f7f_ffff, Network::Mainnet),
         Err(TargetError::AboveLimit(0x1f7f_ffff))
+    );
+
+    // An exponent that puts the target at 2^248: inside 256 bits, so it is the
+    // comparison with the limit that catches it.
+    assert_eq!(
+        to_target(0x2001_0000, Network::Mainnet),
+        Err(TargetError::AboveLimit(0x2001_0000))
     );
 
     // An exponent large enough that the shift alone would leave 256 bits.
     assert_eq!(
-        to_target(0x2001_0000),
-        Err(TargetError::AboveLimit(0x2001_0000))
+        to_target(0xff01_0000, Network::Mainnet),
+        Err(TargetError::AboveLimit(0xff01_0000))
+    );
+}
+
+#[test]
+fn mainnet_and_testnet_take_the_limit_of_specification_section_5_2() {
+    assert_eq!(Network::Mainnet.target_difficulty_limit(), pow_limit());
+    assert_eq!(Network::Testnet.target_difficulty_limit(), pow_limit());
+}
+
+#[test]
+fn the_regtest_limit_is_to_target_of_its_own_nbits() {
+    // `docs/plans/spec-revision-regtest.md`, proposed section 5.13.1: Regtest's
+    // PoWLimit and GenesisTarget are both ToTarget(0x207fffff), and every
+    // Regtest block carries that nBits.
+    let limit = to_target(0x207f_ffff, Network::Regtest).unwrap();
+
+    assert_eq!(limit, Network::Regtest.target_difficulty_limit());
+    assert_eq!(limit, U256::from(0x007f_ffffu32) << 232usize);
+
+    // Just under 2^255, and far above what the specification allows the
+    // networks it describes.
+    assert!(limit < U256::one() << 255usize);
+    assert!(limit > pow_limit());
+
+    // A Regtest job can still be sent to a miner.
+    assert_eq!(
+        hex::encode(stratum_target(limit).unwrap()),
+        "0000000000ffff7f"
+    );
+}
+
+#[test]
+fn the_regtest_nbits_is_refused_on_mainnet_and_testnet() {
+    // The whole point of the limit being per network: 0x207fffff is a valid
+    // Regtest target and an invalid one anywhere the specification reaches.
+    for network in [Network::Mainnet, Network::Testnet] {
+        assert_eq!(
+            to_target(0x207f_ffff, network),
+            Err(TargetError::AboveLimit(0x207f_ffff))
+        );
+    }
+}
+
+#[test]
+fn a_target_above_the_regtest_limit_is_refused_on_regtest_too() {
+    // 2^255, one step above ToTarget(0x207fffff): Regtest's limit is higher,
+    // not absent.
+    assert_eq!(
+        to_target(0x2100_8000, Network::Regtest),
+        Err(TargetError::AboveLimit(0x2100_8000))
+    );
+
+    // And the rest of specification section 5.5.1 applies unchanged.
+    assert_eq!(
+        to_target(0x2000_0000, Network::Regtest),
+        Err(TargetError::Zero(0x2000_0000))
     );
     assert_eq!(
-        to_target(0xff01_0000),
-        Err(TargetError::AboveLimit(0xff01_0000))
+        to_target(0x20ff_ffff, Network::Regtest),
+        Err(TargetError::SignBitSet(0x20ff_ffff))
     );
 }
 
@@ -74,7 +161,7 @@ fn stratum_target_matches_the_contract_fixtures() {
         "0000000000100000"
     );
     assert_eq!(
-        hex::encode(stratum_target(to_target(0x1f07_ffff).unwrap()).unwrap()),
+        hex::encode(stratum_target(to_target(0x1f07_ffff, Network::Mainnet).unwrap()).unwrap()),
         "00000000ffff0700"
     );
 }
@@ -86,7 +173,7 @@ fn stratum_target_is_the_top_64_bits_little_endian() {
     // the hash.
     for target in [
         genesis_target(),
-        to_target(0x1f07_ffff).unwrap(),
+        to_target(0x1f07_ffff, Network::Mainnet).unwrap(),
         pow_limit(),
         U256::one() << 192usize,
     ] {

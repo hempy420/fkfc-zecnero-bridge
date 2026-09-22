@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-use zecnero_bridge::config::{Config, MiningConfig, NodeConfig, StratumConfig};
+use zecnero_bridge::config::{Config, MiningConfig, Network, NodeConfig, StratumConfig};
 
 /// The template fixture, the same one the unit tests use.
 const TEMPLATE_JSON: &str = include_str!("data/template.json");
@@ -207,6 +207,79 @@ async fn an_accepted_proposal_passes_the_template_check() {
     };
 
     zecnero_bridge::check_template(&config).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_regtest_template_passes_the_check_on_regtest() {
+    // The seam this exists for: until the limit became per network, no Regtest
+    // template could be checked at all, because `0x207fffff` is above the
+    // PoWLimit of specification section 5.2.
+    let (node_addr, _submitted) = mock_node_with(MockNodeOptions {
+        template_target: TemplateTarget::Regtest,
+        ..MockNodeOptions::default()
+    })
+    .await;
+
+    let config = Config {
+        node: NodeConfig {
+            network: Network::Regtest,
+            ..node_config(node_addr)
+        },
+        ..Config::default()
+    };
+
+    zecnero_bridge::check_template(&config).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_regtest_template_is_refused_on_mainnet() {
+    // A node on the wrong network, or a configuration that names the wrong
+    // one, must not get an easier target past the check.
+    let (node_addr, _submitted) = mock_node_with(MockNodeOptions {
+        template_target: TemplateTarget::Regtest,
+        ..MockNodeOptions::default()
+    })
+    .await;
+
+    let config = Config {
+        node: node_config(node_addr),
+        ..Config::default()
+    };
+
+    assert_eq!(config.node.network, Network::Mainnet);
+
+    let error = zecnero_bridge::check_template(&config)
+        .await
+        .expect_err("Regtest's nBits is not valid on Mainnet");
+
+    assert!(error.to_string().contains("0x207fffff"), "{error}");
+}
+
+#[tokio::test]
+async fn a_template_above_the_pow_limit_is_refused_on_every_specified_network() {
+    // Specification section 5.5.1 on the networks the specification describes,
+    // which the Regtest limit must not have loosened.
+    for network in [Network::Mainnet, Network::Testnet] {
+        let (node_addr, _submitted) = mock_node_with(MockNodeOptions {
+            template_target: TemplateTarget::AbovePowLimit,
+            ..MockNodeOptions::default()
+        })
+        .await;
+
+        let config = Config {
+            node: NodeConfig {
+                network,
+                ..node_config(node_addr)
+            },
+            ..Config::default()
+        };
+
+        let error = zecnero_bridge::check_template(&config)
+            .await
+            .expect_err("a target above PoWLimit is valid on no specified network");
+
+        assert!(error.to_string().contains("0x1f7fffff"), "{error}");
+    }
 }
 
 #[tokio::test]
@@ -574,11 +647,48 @@ enum SeedHashAnswer {
     Wrong,
 }
 
+/// The proof-of-work target a mock node's templates carry.
+#[derive(Clone, Copy, Default)]
+enum TemplateTarget {
+    /// The fixture's own, `0x1e100000`: the genesis target of specification
+    /// section 5.2.
+    #[default]
+    Genesis,
+
+    /// Regtest's, `0x207fffff`, which is Regtest's `PoWLimit` and above the one
+    /// of specification section 5.2 (`docs/plans/spec-revision-regtest.md`).
+    Regtest,
+
+    /// `0x1f7fffff`, about `2^247`: above `PoWLimit` on every network the
+    /// specification describes, and below Regtest's.
+    AbovePowLimit,
+}
+
+impl TemplateTarget {
+    /// The `bits` and `target` fields a template carries for this target.
+    fn fields(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Genesis => None,
+            Self::Regtest => Some((
+                "207fffff",
+                "7fffff0000000000000000000000000000000000000000000000000000000000",
+            )),
+            Self::AbovePowLimit => Some((
+                "1f7fffff",
+                "007fffff00000000000000000000000000000000000000000000000000000000",
+            )),
+        }
+    }
+}
+
 /// The ways a mock node can answer other than the plain one.
 #[derive(Clone, Copy, Default)]
 struct MockNodeOptions {
     /// The reason proposal mode gives, or `None` to accept the block.
     rejection: Option<&'static str>,
+
+    /// The `bits` and `target` every template carries.
+    template_target: TemplateTarget,
 
     /// Whether to leave `longpollid` out of every template, as a node that
     /// does not long poll does.
@@ -708,6 +818,11 @@ async fn serve_node(
 
                     if options.without_long_poll_id {
                         template.as_object_mut().unwrap().remove("longpollid");
+                    }
+
+                    if let Some((bits, target)) = options.template_target.fields() {
+                        template["bits"] = json!(bits);
+                        template["target"] = json!(target);
                     }
 
                     // Every template after the first extends a different tip,

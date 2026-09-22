@@ -125,7 +125,7 @@ fn n_time_is_the_node_s_time_held_inside_its_own_bounds() {
 fn check_template_accepts_a_template_that_agrees_with_itself() {
     // 0x1e100000 is the genesis target of specification section 5.2.
     assert_eq!(
-        check_template(&template()).unwrap(),
+        check_template(&template(), Network::Mainnet).unwrap(),
         U256::one() << 236usize
     );
 }
@@ -136,7 +136,7 @@ fn check_template_rejects_a_merkle_root_that_is_not_the_root_of_its_transactions
     template.transactions.swap(0, 1);
 
     assert!(matches!(
-        check_template(&template),
+        check_template(&template, Network::Mainnet),
         Err(AssemblyError::MerkleRootMismatch { .. })
     ));
 }
@@ -147,9 +147,31 @@ fn check_template_rejects_a_target_that_disagrees_with_nbits() {
     template.target.0 = U256::one() << 235usize;
 
     assert!(matches!(
-        check_template(&template),
+        check_template(&template, Network::Mainnet),
         Err(AssemblyError::TargetMismatch { .. })
     ));
+}
+
+#[test]
+fn check_template_takes_the_regtest_target_only_on_regtest() {
+    // The template a Regtest node issues: nBits 0x207fffff, which is above the
+    // PoWLimit of specification section 5.2 and is Regtest's own limit
+    // (`docs/plans/spec-revision-regtest.md`).
+    let mut template = template();
+    template.bits.0 = 0x207f_ffff;
+    template.target.0 = Network::Regtest.target_difficulty_limit();
+
+    assert_eq!(
+        check_template(&template, Network::Regtest).unwrap(),
+        Network::Regtest.target_difficulty_limit()
+    );
+
+    for network in [Network::Mainnet, Network::Testnet] {
+        assert_eq!(
+            check_template(&template, network),
+            Err(AssemblyError::Target(TargetError::AboveLimit(0x207f_ffff)))
+        );
+    }
 }
 
 #[test]
@@ -158,7 +180,7 @@ fn check_template_rejects_a_block_over_the_node_s_size_limit() {
     template.size_limit = 100;
 
     assert!(matches!(
-        check_template(&template),
+        check_template(&template, Network::Mainnet),
         Err(AssemblyError::BlockTooLarge { limit: 100, .. })
     ));
 }

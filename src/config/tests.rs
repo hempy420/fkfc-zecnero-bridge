@@ -32,6 +32,36 @@ fn the_defaults_are_the_testnet_ones() {
 }
 
 #[test]
+fn the_network_defaults_to_mainnet_and_is_read_from_the_file() {
+    // Mainnet is the strictest of the three, so a file that forgets to say
+    // holds its node's templates to the PoWLimit of specification section 5.2.
+    assert_eq!(NodeConfig::default().network, Network::Mainnet);
+
+    let config: Config = toml::from_str(
+        r#"
+        [node]
+        network = "Regtest"
+        "#,
+    )
+    .unwrap();
+
+    assert_eq!(config.node.network, Network::Regtest);
+}
+
+#[test]
+fn an_unknown_network_is_refused() {
+    let error = toml::from_str::<Config>(
+        r#"
+        [node]
+        network = "Zcash"
+        "#,
+    )
+    .unwrap_err();
+
+    assert!(error.to_string().contains("Zcash"), "{error}");
+}
+
+#[test]
 fn a_partial_file_keeps_the_other_defaults() {
     let config: Config = toml::from_str(
         r#"

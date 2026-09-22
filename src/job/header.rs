@@ -7,6 +7,7 @@
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::config::Network;
 use crate::job::target::{self, TargetError};
 use crate::job::u256::U256;
 use crate::node::template::BlockTemplate;
@@ -182,7 +183,10 @@ pub fn n_time(template: &BlockTemplate) -> Result<u32, AssemblyError> {
 /// Both checks are cheap and catch a class of bug that is otherwise invisible
 /// until the node rejects a mined block: a merkle root or a target that does
 /// not describe the template it arrived in.
-pub fn check_template(template: &BlockTemplate) -> Result<U256, AssemblyError> {
+///
+/// `network` is the configured one rather than anything the template says, so
+/// that a node cannot widen the proof-of-work limit it is held to.
+pub fn check_template(template: &BlockTemplate, network: Network) -> Result<U256, AssemblyError> {
     let computed = merkle_root(&transaction_ids(template));
     let claimed = template.default_roots.merkle_root.internal_order();
 
@@ -193,7 +197,7 @@ pub fn check_template(template: &BlockTemplate) -> Result<U256, AssemblyError> {
         });
     }
 
-    let expanded = target::to_target(template.bits.0)?;
+    let expanded = target::to_target(template.bits.0, network)?;
 
     if expanded != template.target.0 {
         return Err(AssemblyError::TargetMismatch {

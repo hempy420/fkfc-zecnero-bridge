@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use thiserror::Error;
 
-use crate::config::NodeConfig;
+use crate::config::{Network, NodeConfig};
 use template::{BlockTemplate, Hash32};
 
 pub mod template;
@@ -144,6 +144,9 @@ pub struct NodeClient {
     /// The node's RPC endpoint.
     url: String,
 
+    /// The network the node is on, from the configuration.
+    network: Network,
+
     /// Where to re-read the cookie when the node restarts.
     cookie_path: Option<PathBuf>,
 
@@ -179,10 +182,20 @@ impl NodeClient {
                 .timeout(Duration::from_secs(config.long_poll_timeout_secs))
                 .build()?,
             url: config.rpc_url.clone(),
+            network: config.network,
             cookie_path: config.cookie_path.clone(),
             credentials: RwLock::new(credentials),
             next_id: AtomicU64::new(0),
         })
+    }
+
+    /// The network this node is on, which fixes the proof-of-work limit its
+    /// templates are held to.
+    ///
+    /// It is the configured value, not one the node reported: nothing the node
+    /// sends may widen a consensus check the bridge makes on its templates.
+    pub fn network(&self) -> Network {
+        self.network
     }
 
     /// Fetches a block template.

@@ -4,6 +4,8 @@ use super::*;
 
 use serde_json::json;
 
+use crate::config::Network;
+
 #[test]
 fn a_login_is_parsed_and_any_credentials_are_accepted() {
     let line = r#"{"id":1,"jsonrpc":"2.0","method":"login","params":{"login":"anything","pass":"x","agent":"XMRig/6.26.0","rigid":"desk"}}"#;
@@ -197,7 +199,7 @@ fn an_issued_job_has_a_zero_miner_nonce_and_the_session_s_extra_nonce() {
     use std::sync::Arc;
 
     let template = template();
-    let network_target = header::check_template(&template).unwrap();
+    let network_target = header::check_template(&template, Network::Mainnet).unwrap();
     let work = Arc::new(Work {
         template: Arc::new(template),
         seed_hash: [0x22; 32],

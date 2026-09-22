@@ -31,6 +31,27 @@ pub enum ConfigError {
     },
 }
 
+/// The network a node is on.
+///
+/// The bridge is told this rather than asking the node. `getblocktemplate`
+/// does not carry the network, and the one call that does would be a fourth
+/// method in a contract that has three; more to the point, a consensus limit
+/// taken from a node's own word can be relaxed by misconfiguring that node.
+/// Mainnet is the default because it is the strictest of the three.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+pub enum Network {
+    /// The Zecnero main network.
+    #[default]
+    Mainnet,
+
+    /// The public test network.
+    Testnet,
+
+    /// The private network a node runs for local testing, which the
+    /// specification does not describe (section 2).
+    Regtest,
+}
+
 /// The bridge's configuration.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -64,6 +85,14 @@ impl Config {
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct NodeConfig {
+    /// The network the node is on, which fixes the proof-of-work limit its
+    /// templates are held to.
+    ///
+    /// Regtest's limit is far above the `PoWLimit` of specification section
+    /// 5.2, so a Regtest template is refused on any other setting
+    /// (`docs/plans/spec-revision-regtest.md`).
+    pub network: Network,
+
     /// The node's JSON-RPC endpoint. Plain HTTP: the bridge is a loopback or
     /// local network service and does no TLS.
     pub rpc_url: String,
@@ -88,6 +117,7 @@ pub struct NodeConfig {
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
+            network: Network::Mainnet,
             rpc_url: "http://127.0.0.1:18732".to_string(),
             cookie_path: None,
             rpc_user: None,

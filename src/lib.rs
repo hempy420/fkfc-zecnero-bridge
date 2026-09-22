@@ -94,13 +94,14 @@ pub async fn check_template(config: &Config) -> Result<(), BridgeError> {
     let template = node.block_template(None).await?;
 
     tracing::info!(
+        network = ?node.network(),
         height = template.height,
         transactions = template.transactions.len(),
         previous_block = %template.previous_block_hash,
         "fetched a template",
     );
 
-    let target = header::check_template(&template)?;
+    let target = header::check_template(&template, node.network())?;
     tracing::info!(target = %format_args!("{target:#x}"), "the template agrees with itself");
 
     let prefix = HeaderPrefix::new(&template, [0u8; EXTRA_NONCE_LEN])?;
@@ -220,7 +221,7 @@ async fn build_work(
     stratum: &StratumConfig,
     generation: u64,
 ) -> Result<Work, BridgeError> {
-    let network_target = header::check_template(&template)?;
+    let network_target = header::check_template(&template, node.network())?;
     let seed_hash = seed_hash(node, &template, seeds).await?;
 
     Ok(Work {
