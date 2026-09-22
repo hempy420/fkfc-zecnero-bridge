@@ -1,6 +1,6 @@
 <div align="center">
 
-<img alt="zecnero-bridge" src=".github/assets/banner.png" width="900">
+<img alt="zecnero-bridge" src="assets/banner.png" width="900">
 
 [![role](https://img.shields.io/badge/role-solo%20mining%20bridge-3B82F6?style=flat-square)](#what-it-is)
 [![protocol](https://img.shields.io/badge/protocol-stratum-8250DF?style=flat-square)](#how-it-works)
