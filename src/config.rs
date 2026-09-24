@@ -111,6 +111,11 @@ pub struct NodeConfig {
     pub timeout_secs: u64,
 
     /// How long to let the node hold a long poll open.
+    ///
+    /// The node holds a long poll until the tip or the mempool changes, or until the template's
+    /// `maxtime` is reached, which on a quiet chain is `MTP + 2700` seconds away. A shorter
+    /// deadline than that fires on every quiet stretch, which costs nothing but looks like a
+    /// failure, so the default outlasts it.
     pub long_poll_timeout_secs: u64,
 }
 
@@ -123,7 +128,7 @@ impl Default for NodeConfig {
             rpc_user: None,
             rpc_password: None,
             timeout_secs: 10,
-            long_poll_timeout_secs: 120,
+            long_poll_timeout_secs: 3600,
         }
     }
 }

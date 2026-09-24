@@ -100,6 +100,14 @@ pub enum NodeError {
     #[error("the node rejected the bridge's RPC credentials")]
     Unauthorized,
 
+    /// A long poll reached the bridge's own deadline with the node still holding it.
+    ///
+    /// The node answers a long poll when the tip or the mempool changes, so on a quiet chain it
+    /// holds one open for as long as the template stays valid. Reaching the deadline means there
+    /// was no new work, not that anything failed.
+    #[error("the node held the long poll for {0} seconds without new work")]
+    LongPollDeadline(u64),
+
     /// The node returned a JSON-RPC error.
     #[error("the node returned error {code} for {method}: {message}")]
     Rpc {
@@ -150,6 +158,9 @@ pub struct NodeClient {
     /// Where to re-read the cookie when the node restarts.
     cookie_path: Option<PathBuf>,
 
+    /// The deadline the long-poll client is built with, for reporting a timeout as one.
+    long_poll_timeout_secs: u64,
+
     /// The credentials, reloaded on a 401.
     credentials: RwLock<Option<Credentials>>,
 
@@ -184,6 +195,7 @@ impl NodeClient {
             url: config.rpc_url.clone(),
             network: config.network,
             cookie_path: config.cookie_path.clone(),
+            long_poll_timeout_secs: config.long_poll_timeout_secs,
             credentials: RwLock::new(credentials),
             next_id: AtomicU64::new(0),
         })
@@ -306,7 +318,15 @@ impl NodeClient {
             request = request.basic_auth(credentials.user, Some(credentials.password));
         }
 
-        let response = request.send().await?;
+        let response = match request.send().await {
+            Ok(response) => response,
+            // A long poll that reaches the bridge's deadline means the node had no new work, not
+            // that the call failed.
+            Err(error) if long_poll && error.is_timeout() => {
+                return Err(NodeError::LongPollDeadline(self.long_poll_timeout_secs))
+            }
+            Err(error) => return Err(error.into()),
+        };
 
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             return Err(NodeError::Unauthorized);

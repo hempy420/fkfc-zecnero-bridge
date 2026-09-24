@@ -20,7 +20,7 @@ use crate::error::BridgeError;
 use crate::job::header::{self, HeaderPrefix, EXTRA_NONCE_LEN};
 use crate::job::{share_target, JobStore, Work};
 use crate::node::template::{self, BlockTemplate};
-use crate::node::{NodeClient, ProposalOutcome};
+use crate::node::{NodeClient, NodeError, ProposalOutcome};
 use crate::stratum::Server;
 
 pub mod config;
@@ -147,6 +147,12 @@ async fn template_task(
         let sent = long_poll_id.clone();
         let template = match node.block_template(sent.as_deref()).await {
             Ok(template) => template,
+            // The node holds a long poll until there is new work, so reaching the bridge's own
+            // deadline is a quiet chain, not a failure.
+            Err(NodeError::LongPollDeadline(seconds)) => {
+                tracing::info!(seconds, "no new work from the node, asking again");
+                continue;
+            }
             Err(error) => {
                 tracing::warn!(%error, "could not get a block template, will retry");
                 sleep_secs(mining.retry_interval_secs).await;

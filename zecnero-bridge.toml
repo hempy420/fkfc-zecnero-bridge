@@ -21,7 +21,7 @@ rpc_url = "http://127.0.0.1:18732"
 # rpc_password = ""
 
 timeout_secs = 10
-long_poll_timeout_secs = 120
+long_poll_timeout_secs = 3600
 
 [mining]
 # Pass the node's longpollid back, so it answers as soon as the tip or the
