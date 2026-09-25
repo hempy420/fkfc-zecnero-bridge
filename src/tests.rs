@@ -139,7 +139,7 @@ async fn a_key_that_cannot_be_checked_is_used_unchecked() {
 // Key selection, one test per height of the table of specification section
 // 5.4.2. Height 0 is not among them: the all-zero key belongs to the genesis
 // block alone, which the node produces and the bridge never mines
-// (`docs/plans/bridge-node-contract.md` section 3, CLAUDE.md invariant 6), so
+// (`docs/plans/bridge-node-contract.md` section 3), so
 // the bridge has no branch that selects it and none is invented here to be
 // tested. That `s(0) = 0` is asserted in `node::template::tests`.
 

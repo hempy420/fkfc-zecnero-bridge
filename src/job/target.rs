@@ -41,8 +41,8 @@ pub fn pow_limit() -> U256 {
 /// just under `2^255`.
 ///
 /// Regtest is not described by the specification, which covers Mainnet and
-/// Testnet and leaves other networks undescribed (section 2). The value is
-/// Cole's decision of 2026-09-21, written up in
+/// Testnet and leaves other networks undescribed (section 2). The value was
+/// decided on 2026-09-21 and is written up in
 /// `docs/plans/spec-revision-regtest.md` as the proposed section 5.13.1. It is
 /// what makes a Regtest block cost about two RandomX hashes instead of `2^13`.
 pub fn regtest_pow_limit() -> U256 {
