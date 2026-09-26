@@ -565,6 +565,20 @@ impl NodeClient {
         })
     }
 
+    /// Makes a JSON-RPC call the client has no method of its own for, and
+    /// decodes its result.
+    ///
+    /// The call goes through the same credentials, cookie reload and error
+    /// sorting as the others, so a caller that needs `getblock` or
+    /// `getmininginfo` does not need a second client.
+    pub async fn request<T: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<T, NodeError> {
+        self.call(method, params, false).await
+    }
+
     /// Makes one JSON-RPC call, retrying once with a fresh cookie if the node
     /// says the credentials are wrong.
     async fn call<T: DeserializeOwned>(

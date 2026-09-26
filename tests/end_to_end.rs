@@ -729,6 +729,36 @@ async fn a_cookie_written_after_the_bridge_started_is_picked_up() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[tokio::test]
+async fn a_request_for_another_method_goes_through_the_same_client() {
+    let (node_addr, _submitted, counts) = mock_node_counting(MockNodeOptions {
+        required_auth: Some(("__cookie__", "c2VjcmV0")),
+        ..MockNodeOptions::default()
+    })
+    .await;
+
+    let dir = temp_path("request");
+    let cookie = dir.join(".cookie");
+    std::fs::write(&cookie, "__cookie__:c2VjcmV0").unwrap();
+
+    let node = NodeClient::new(&NodeConfig {
+        rpc_url: format!("http://{node_addr}"),
+        cookie_path: Some(cookie),
+        timeout_secs: 5,
+        ..NodeConfig::default()
+    })
+    .unwrap();
+
+    let info: Value = node.request("getblockchaininfo", json!([])).await.unwrap();
+    assert_eq!(info["estimatedheight"], 5000);
+    assert!(counts.authorized() > 0);
+
+    let hash: String = node.request("getblockhash", json!([4096])).await.unwrap();
+    assert_eq!(hash, SEED_BLOCK_HASH_DISPLAY);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A fresh directory under the system's temporary directory.
 fn temp_path(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
