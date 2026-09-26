@@ -4,14 +4,15 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use thiserror::Error;
 
-use crate::config::{Network, NodeConfig};
+use crate::config::{default_cookie_path, Network, NodeConfig};
 use template::{BlockTemplate, Hash32};
 
 pub mod template;
@@ -72,11 +73,31 @@ pub enum ProposalOutcome {
     Rejected(String),
 }
 
+/// The Testnet's genesis block hash, as `getblockhash 0` prints it.
+///
+/// `zecnerod` reports `chain: "test"` for Regtest as well as the Testnet, so
+/// the genesis block is what tells the two apart.
+pub const TESTNET_GENESIS_HASH: &str =
+    "004aa9ae10c69d42dfba2ecd1485aab0881109c73d49796336a5c976461df0a8";
+
+/// The JSON-RPC error code `zecnerod` answers `getblocktemplate` with while it
+/// is not synced to the tip (`zebra-rpc`, `NOT_SYNCED_ERROR_CODE`).
+const NOT_SYNCED_ERROR_CODE: i64 = -10;
+
+/// What to tell someone whose node has no RPC endpoint the bridge can reach.
+const START_THE_NODE: &str =
+    "Start it, with listen_addr = \"127.0.0.1:18732\" under [rpc] in zecnerod.toml.";
+
 /// A call to the node that did not return what it should have.
+///
+/// Every message is one line that says what to do about it.
 #[derive(Debug, Error)]
 pub enum NodeError {
     /// The RPC cookie could not be read.
-    #[error("could not read the RPC cookie at {path}: {source}")]
+    #[error(
+        "could not read the RPC cookie at {path}: {source}. Set node.cookie_path to the .cookie \
+         file in zecnerod's [rpc] cookie_dir"
+    )]
     Cookie {
         /// Where the bridge looked.
         path: PathBuf,
@@ -85,20 +106,40 @@ pub enum NodeError {
     },
 
     /// The RPC cookie is not in the node's `user:password` form.
-    #[error("the RPC cookie at {0} is not in the form user:password")]
+    #[error(
+        "the RPC cookie at {0} is not in the form user:password. Set node.cookie_path to the \
+         .cookie file zecnerod writes"
+    )]
     MalformedCookie(PathBuf),
 
-    /// Neither a cookie nor a user and password were configured.
-    #[error("no RPC credentials: set node.cookie_path, or node.rpc_user and node.rpc_password")]
-    NoCredentials,
+    /// Only one of a user name and a password was configured.
+    #[error("node.rpc_user and node.rpc_password go together: set both, or neither")]
+    HalfCredentials,
 
-    /// The HTTP request itself failed.
-    #[error("the request to the node failed: {0}")]
-    Http(#[from] reqwest::Error),
+    /// The node could not be reached at all.
+    #[error("Can't reach zecnerod at {url}: {reason}. {START_THE_NODE}")]
+    Unreachable {
+        /// The endpoint the bridge tried.
+        url: String,
+        /// Why the connection failed.
+        reason: String,
+    },
+
+    /// The HTTP request reached something, but not a JSON-RPC answer.
+    #[error(
+        "the request to {url} failed: {reason}. Check that node.rpc_url is zecnerod's [rpc] \
+         listen_addr"
+    )]
+    Http {
+        /// The endpoint the bridge tried.
+        url: String,
+        /// What went wrong.
+        reason: String,
+    },
 
     /// The node rejected the credentials.
-    #[error("the node rejected the bridge's RPC credentials")]
-    Unauthorized,
+    #[error("zecnerod refused the bridge's RPC credentials: {0}")]
+    Unauthorized(String),
 
     /// A long poll reached the bridge's own deadline with the node still holding it.
     ///
@@ -108,8 +149,19 @@ pub enum NodeError {
     #[error("the node held the long poll for {0} seconds without new work")]
     LongPollDeadline(u64),
 
-    /// The node returned a JSON-RPC error.
-    #[error("the node returned error {code} for {method}: {message}")]
+    /// The node has no `miner_address`, so it cannot build a template.
+    #[error(
+        "The node has no miner address: set miner_address under [mining] in zecnerod.toml \
+         (for example miner_address = \"nm...\") and restart zecnerod"
+    )]
+    NoMinerAddress,
+
+    /// The node is not synced to the tip yet, so it has no template to give.
+    #[error("zecnerod is still syncing ({0}). Wait for it to reach the tip")]
+    Syncing(String),
+
+    /// The node returned some other JSON-RPC error.
+    #[error("zecnerod returned error {code} to {method}: {message}")]
     Rpc {
         /// The method that was called.
         method: &'static str,
@@ -120,13 +172,98 @@ pub enum NodeError {
     },
 
     /// The node's response could not be read.
-    #[error("could not read the node's response to {method}: {source}")]
+    #[error(
+        "could not read the response to {method}: {source}. Check that node.rpc_url is \
+         zecnerod's, and that zecnerod and zecnero-bridge are the same release"
+    )]
     Decode {
         /// The method that was called.
         method: &'static str,
         /// Why it could not be read.
         source: serde_json::Error,
     },
+
+    /// The node reports a chain the bridge does not know.
+    #[error(
+        "zecnerod reports chain \"{0}\", which this bridge does not know. Use zecnerod and \
+         zecnero-bridge from the same release"
+    )]
+    UnknownChain(String),
+}
+
+impl NodeError {
+    /// Whether the node is up but not ready to hand out work yet.
+    pub fn is_syncing(&self) -> bool {
+        matches!(self, Self::Syncing(_))
+    }
+
+    /// Whether the node could not be reached at all.
+    pub fn is_unreachable(&self) -> bool {
+        matches!(self, Self::Unreachable { .. })
+    }
+
+    /// Sorts a JSON-RPC error into the cases a new user can do something about.
+    fn from_rpc(method: &'static str, code: i64, message: String) -> Self {
+        // The first text is the launch build's; the second is the one that
+        // names the setting.
+        if method == "getblocktemplate"
+            && (message.contains("miner parameters are required")
+                || message.contains("set miner_address under [mining]"))
+        {
+            return Self::NoMinerAddress;
+        }
+
+        if code == NOT_SYNCED_ERROR_CODE
+            || message.contains("mempool is not active")
+            || message.contains("no chain tip available yet")
+            || message.contains("state is empty")
+        {
+            return Self::Syncing(crate::config::one_line(&message));
+        }
+
+        Self::Rpc {
+            method,
+            code,
+            message: crate::config::one_line(&message),
+        }
+    }
+}
+
+/// The part of `getblockchaininfo` the bridge reads.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct BlockchainInfo {
+    /// `main`, `test` or `regtest`. `zecnerod` says `test` on Regtest too.
+    pub chain: String,
+
+    /// The height of the node's best chain.
+    pub blocks: u32,
+
+    /// The node's estimate of the network's tip height.
+    #[serde(rename = "estimatedheight", default)]
+    pub estimated_height: Option<u32>,
+}
+
+impl BlockchainInfo {
+    /// The height the node is syncing towards: its estimate, or its own height
+    /// if that is higher, since the estimate is only an estimate.
+    pub fn target_height(&self) -> u32 {
+        self.estimated_height.unwrap_or(0).max(self.blocks)
+    }
+
+    /// `height X / Y (Z%)`, for a node that has not served a template yet.
+    ///
+    /// The percentage stops at 99: a node whose estimate it has reached may
+    /// still be catching up, and only a template says it is done.
+    pub fn progress(&self) -> String {
+        let target = self.target_height();
+        let percent = if target == 0 {
+            0
+        } else {
+            (u64::from(self.blocks) * 100 / u64::from(target)).min(99)
+        };
+
+        format!("height {} / {} ({percent}%)", self.blocks, target)
+    }
 }
 
 /// The credentials for HTTP basic authentication.
@@ -137,6 +274,20 @@ struct Credentials {
 
     /// The password.
     password: String,
+}
+
+/// Where the bridge's credentials come from.
+#[derive(Clone, Debug)]
+enum CredentialSource {
+    /// `node.rpc_user` and `node.rpc_password`.
+    UserPassword,
+
+    /// A cookie file, configured or the node's default. Re-read when the node
+    /// refuses it, since the node writes a new one every time it starts.
+    Cookie(PathBuf),
+
+    /// Nothing: the platform has no cache directory to look in.
+    None,
 }
 
 /// A JSON-RPC client for one node.
@@ -152,16 +303,17 @@ pub struct NodeClient {
     /// The node's RPC endpoint.
     url: String,
 
-    /// The network the node is on, from the configuration.
-    network: Network,
+    /// The network the node reported, once [`Self::detect_network`] has asked.
+    network: OnceLock<Network>,
 
-    /// Where to re-read the cookie when the node restarts.
-    cookie_path: Option<PathBuf>,
+    /// Where the credentials come from.
+    source: CredentialSource,
 
     /// The deadline the long-poll client is built with, for reporting a timeout as one.
     long_poll_timeout_secs: u64,
 
-    /// The credentials, reloaded on a 401.
+    /// The credentials, reloaded on a 401. `None` sends no Authorization
+    /// header, for a node with cookie authentication off.
     credentials: RwLock<Option<Credentials>>,
 
     /// Counts requests, for JSON-RPC identifiers.
@@ -172,42 +324,114 @@ impl NodeClient {
     /// Connects to the node described by `config`.
     ///
     /// This reads the cookie but makes no request, so a bridge can start before
-    /// the node is ready.
+    /// the node is ready. A missing cookie is not an error: the node may not
+    /// have written it yet, or may have cookie authentication off.
     pub fn new(config: &NodeConfig) -> Result<Self, NodeError> {
-        let credentials = match (&config.rpc_user, &config.rpc_password) {
-            (Some(user), Some(password)) => Some(Credentials {
-                user: user.clone(),
-                password: password.clone(),
-            }),
-            _ => match &config.cookie_path {
-                Some(path) => Some(read_cookie(path)?),
-                None => return Err(NodeError::NoCredentials),
+        let (source, credentials) = match (&config.rpc_user, &config.rpc_password) {
+            (Some(user), Some(password)) => {
+                tracing::info!("Using rpc_user and rpc_password from the config");
+
+                (
+                    CredentialSource::UserPassword,
+                    Some(Credentials {
+                        user: user.clone(),
+                        password: password.clone(),
+                    }),
+                )
+            }
+            (Some(_), None) | (None, Some(_)) => return Err(NodeError::HalfCredentials),
+            (None, None) => match config.cookie_path.clone().or_else(default_cookie_path) {
+                Some(path) => {
+                    let credentials = read_cookie_if_present(&path)?;
+
+                    if credentials.is_some() {
+                        tracing::info!("Using the node's RPC cookie at {}", path.display());
+                    } else {
+                        tracing::info!(
+                            "No RPC cookie at {}, connecting without credentials (for a node \
+                             with enable_cookie_auth = false)",
+                            path.display(),
+                        );
+                    }
+
+                    (CredentialSource::Cookie(path), credentials)
+                }
+                None => {
+                    tracing::info!(
+                        "No cache directory to look for the node's RPC cookie in, connecting \
+                         without credentials (for a node with enable_cookie_auth = false)"
+                    );
+
+                    (CredentialSource::None, None)
+                }
             },
         };
 
+        let build = |timeout_secs| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(timeout_secs))
+                .build()
+                .map_err(|error| NodeError::Http {
+                    url: config.rpc_url.clone(),
+                    reason: root_cause(&error),
+                })
+        };
+
         Ok(Self {
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(config.timeout_secs))
-                .build()?,
-            long_poll_http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(config.long_poll_timeout_secs))
-                .build()?,
+            http: build(config.timeout_secs)?,
+            long_poll_http: build(config.long_poll_timeout_secs)?,
             url: config.rpc_url.clone(),
-            network: config.network,
-            cookie_path: config.cookie_path.clone(),
+            network: OnceLock::new(),
+            source,
             long_poll_timeout_secs: config.long_poll_timeout_secs,
             credentials: RwLock::new(credentials),
             next_id: AtomicU64::new(0),
         })
     }
 
-    /// The network this node is on, which fixes the proof-of-work limit its
-    /// templates are held to.
+    /// The node's RPC endpoint.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The network the node reported, or `None` before
+    /// [`Self::detect_network`] has asked.
+    pub fn network(&self) -> Option<Network> {
+        self.network.get().copied()
+    }
+
+    /// Asks the node which network it is on, and remembers the answer.
     ///
-    /// It is the configured value, not one the node reported: nothing the node
-    /// sends may widen a consensus check the bridge makes on its templates.
-    pub fn network(&self) -> Network {
-        self.network
+    /// `getblockchaininfo` says `main` or `test`, and `test` on Regtest too,
+    /// so for `test` the genesis block decides: the Testnet's is
+    /// [`TESTNET_GENESIS_HASH`], and any other is a Regtest chain.
+    pub async fn detect_network(&self) -> Result<(Network, BlockchainInfo), NodeError> {
+        let info = self.blockchain_info().await?;
+
+        let network = match info.chain.as_str() {
+            "main" => Network::Mainnet,
+            "regtest" => Network::Regtest,
+            "test" => {
+                if self.block_hash(0).await?.display_hex() == TESTNET_GENESIS_HASH {
+                    Network::Testnet
+                } else {
+                    Network::Regtest
+                }
+            }
+            other => return Err(NodeError::UnknownChain(other.to_string())),
+        };
+
+        // A node does not change networks while it runs; if one somehow did,
+        // the first answer stands and the templates it no longer fits are
+        // refused.
+        let _ = self.network.set(network);
+
+        Ok((network, info))
+    }
+
+    /// Fetches the part of `getblockchaininfo` the bridge reads.
+    pub async fn blockchain_info(&self) -> Result<BlockchainInfo, NodeError> {
+        self.call("getblockchaininfo", json!([]), false).await
     }
 
     /// Fetches a block template.
@@ -274,9 +498,12 @@ impl NodeClient {
         long_poll: bool,
     ) -> Result<T, NodeError> {
         match self.call_once(method, &params, long_poll).await {
-            Err(NodeError::Unauthorized) if self.cookie_path.is_some() => {
-                // The node rewrites its cookie whenever it restarts, so one
-                // stale cookie is expected rather than a misconfiguration.
+            Err(NodeError::Unauthorized(_))
+                if matches!(self.source, CredentialSource::Cookie(_)) =>
+            {
+                // The node rewrites its cookie whenever it restarts, and may
+                // not have written one at all when the bridge started, so one
+                // refusal is expected rather than a misconfiguration.
                 self.reload_cookie()?;
                 self.call_once(method, &params, long_poll).await
             }
@@ -314,8 +541,8 @@ impl NodeClient {
             .expect("credentials lock is never poisoned")
             .clone();
 
-        if let Some(credentials) = credentials {
-            request = request.basic_auth(credentials.user, Some(credentials.password));
+        if let Some(credentials) = &credentials {
+            request = request.basic_auth(&credentials.user, Some(&credentials.password));
         }
 
         let response = match request.send().await {
@@ -325,29 +552,49 @@ impl NodeClient {
             Err(error) if long_poll && error.is_timeout() => {
                 return Err(NodeError::LongPollDeadline(self.long_poll_timeout_secs))
             }
-            Err(error) => return Err(error.into()),
+            Err(error) if error.is_connect() || error.is_timeout() => {
+                return Err(NodeError::Unreachable {
+                    url: self.url.clone(),
+                    reason: root_cause(&error),
+                })
+            }
+            Err(error) => return Err(self.http_error(&error)),
         };
 
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(NodeError::Unauthorized);
+            return Err(NodeError::Unauthorized(
+                self.unauthorized_hint(credentials.is_some()),
+            ));
         }
 
-        let response: Value = response.error_for_status()?.json().await?;
+        // `zecnerod` answers a JSON-RPC error with a JSON body, sometimes under
+        // an HTTP error status, so the body is read before the status.
+        let status = response.status();
+        let response: Value = match response.json().await {
+            Ok(response) => response,
+            Err(error) if !status.is_success() => {
+                return Err(NodeError::Http {
+                    url: self.url.clone(),
+                    reason: format!("HTTP {status}: {}", root_cause(&error)),
+                })
+            }
+            Err(error) => return Err(self.http_error(&error)),
+        };
 
         if let Some(error) = response.get("error") {
             if !error.is_null() {
-                return Err(NodeError::Rpc {
+                return Err(NodeError::from_rpc(
                     method,
-                    code: error
+                    error
                         .get("code")
                         .and_then(Value::as_i64)
                         .unwrap_or_default(),
-                    message: error
+                    error
                         .get("message")
                         .and_then(Value::as_str)
                         .unwrap_or("no message")
                         .to_string(),
-                });
+                ));
             }
         }
 
@@ -356,22 +603,84 @@ impl NodeClient {
         serde_json::from_value(result).map_err(|source| NodeError::Decode { method, source })
     }
 
+    /// A failed request that reached something other than a JSON-RPC server.
+    fn http_error(&self, error: &reqwest::Error) -> NodeError {
+        NodeError::Http {
+            url: self.url.clone(),
+            reason: root_cause(error),
+        }
+    }
+
+    /// What to do about a 401, given where the credentials came from.
+    fn unauthorized_hint(&self, sent_credentials: bool) -> String {
+        const SET_COOKIE_PATH: &str =
+            "set node.cookie_path to the .cookie file in the cookie_dir under [rpc] in zecnerod.toml";
+
+        match &self.source {
+            CredentialSource::UserPassword => {
+                "check node.rpc_user and node.rpc_password, or remove both to use the node's \
+                 cookie"
+                    .to_string()
+            }
+            CredentialSource::Cookie(path) if sent_credentials => format!(
+                "the cookie at {} is not the one zecnerod is using: {SET_COOKIE_PATH}",
+                path.display(),
+            ),
+            CredentialSource::Cookie(path) => format!(
+                "zecnerod has cookie authentication on and there is no cookie at {}: \
+                 {SET_COOKIE_PATH}",
+                path.display(),
+            ),
+            CredentialSource::None => {
+                format!("zecnerod has cookie authentication on: {SET_COOKIE_PATH}")
+            }
+        }
+    }
+
     /// Re-reads the cookie from disk.
+    ///
+    /// A cookie that is still missing is not an error here: the retried call
+    /// is refused again and says what to do.
     fn reload_cookie(&self) -> Result<(), NodeError> {
-        let Some(path) = &self.cookie_path else {
+        let CredentialSource::Cookie(path) = &self.source else {
             return Ok(());
         };
 
-        let credentials = read_cookie(path)?;
+        let Some(credentials) = read_cookie_if_present(path)? else {
+            return Ok(());
+        };
 
         *self
             .credentials
             .write()
             .expect("credentials lock is never poisoned") = Some(credentials);
 
-        tracing::info!(?path, "reloaded the node's RPC cookie");
+        tracing::info!("Reloaded the node's RPC cookie at {}", path.display());
 
         Ok(())
+    }
+}
+
+/// The most specific cause of an error, which is the one that says what
+/// happened (`Connection refused (os error 111)`, say), on one line.
+fn root_cause(error: &dyn std::error::Error) -> String {
+    let mut cause = error;
+
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+
+    crate::config::one_line(&cause.to_string())
+}
+
+/// Reads the node's RPC cookie, or `None` if there is no file.
+fn read_cookie_if_present(path: &PathBuf) -> Result<Option<Credentials>, NodeError> {
+    match read_cookie(path) {
+        Ok(credentials) => Ok(Some(credentials)),
+        Err(NodeError::Cookie { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 

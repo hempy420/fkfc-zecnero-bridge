@@ -15,7 +15,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-use crate::config::{Config, MiningConfig, StratumConfig};
+use crate::config::{Config, MiningConfig, Network, StratumConfig};
 use crate::error::BridgeError;
 use crate::job::header::{self, HeaderPrefix, EXTRA_NONCE_LEN};
 use crate::job::{share_target, JobStore, Work};
@@ -36,12 +36,34 @@ mod tests;
 /// template task stops.
 ///
 /// Only an interrupt is a success. Everything else is an error, so that a
-/// process supervisor restarts a bridge that can no longer do its job.
+/// process supervisor restarts a bridge that can no longer do its job. A node
+/// that is starting, unreachable or still syncing is waited for, not an error.
 pub async fn run(config: Config) -> Result<(), BridgeError> {
     let node = Arc::new(NodeClient::new(&config.node)?);
     let store = Arc::new(Mutex::new(JobStore::new(config.stratum.keep_jobs)));
     let (work_tx, work_rx) = watch::channel(None);
-    let listener = TcpListener::bind(config.stratum.listen_addr).await?;
+
+    let listen_addr = config.stratum.listen_addr;
+    let listener =
+        TcpListener::bind(listen_addr)
+            .await
+            .map_err(|source| BridgeError::StratumBind {
+                addr: listen_addr,
+                source,
+            })?;
+    tracing::info!(
+        "Listening for miners on {}",
+        listener.local_addr().unwrap_or(listen_addr)
+    );
+
+    let network = tokio::select! {
+        result = wait_for_network(&node, &config) => result?,
+        result = tokio::signal::ctrl_c() => {
+            result?;
+            tracing::info!("interrupted, shutting down");
+            return Ok(());
+        }
+    };
 
     let server = Arc::new(Server::new(
         store.clone(),
@@ -52,6 +74,7 @@ pub async fn run(config: Config) -> Result<(), BridgeError> {
 
     let templates = tokio::spawn(template_task(
         node,
+        network,
         config.mining.clone(),
         config.stratum.clone(),
         work_tx,
@@ -79,6 +102,74 @@ pub async fn run(config: Config) -> Result<(), BridgeError> {
     Ok(())
 }
 
+/// Asks the node which network it is on, and checks it against
+/// `node.network` if the configuration names one.
+///
+/// The network fixes the proof-of-work limit the bridge holds templates to,
+/// so this is the first call the bridge makes.
+pub async fn connect(
+    node: &NodeClient,
+    configured: Option<Network>,
+) -> Result<Network, BridgeError> {
+    let (network, info) = node.detect_network().await?;
+
+    if let Some(configured) = configured {
+        if configured != network {
+            return Err(BridgeError::NetworkMismatch {
+                configured,
+                node: network,
+            });
+        }
+    }
+
+    tracing::info!(
+        "Connected to zecnerod at {}: {network}, height {}",
+        node.url(),
+        info.blocks,
+    );
+
+    Ok(network)
+}
+
+/// Waits for the node to answer, and returns its network.
+///
+/// A node that is not running yet, or refuses the credentials, is asked again
+/// every `retry_interval_secs`, saying why each time. A node on the wrong
+/// network, or one the bridge does not understand, stops the bridge.
+async fn wait_for_network(node: &NodeClient, config: &Config) -> Result<Network, BridgeError> {
+    loop {
+        match connect(node, config.node.network).await {
+            Ok(network) => return Ok(network),
+            Err(BridgeError::Node(NodeError::UnknownChain(chain))) => {
+                return Err(NodeError::UnknownChain(chain).into())
+            }
+            Err(BridgeError::Node(error)) => log_node_not_ready(&error),
+            Err(error) => return Err(error),
+        }
+
+        sleep_secs(config.mining.retry_interval_secs).await;
+    }
+}
+
+/// Says, in one line, why the node has no work yet.
+fn log_node_not_ready(error: &NodeError) {
+    match error {
+        NodeError::Unreachable { url, reason } => {
+            tracing::warn!("Waiting for zecnerod at {url}: {reason}");
+        }
+        error => tracing::warn!("{error}"),
+    }
+}
+
+/// Says how far the node has synced, in the line
+/// `Waiting for node to sync: height X / Y (Z%)`.
+async fn log_sync_progress(node: &NodeClient) {
+    match node.blockchain_info().await {
+        Ok(info) => tracing::info!("Waiting for node to sync: {}", info.progress()),
+        Err(error) => log_node_not_ready(&error),
+    }
+}
+
 /// Fetches one template, assembles its block, and asks the node whether the
 /// block is well formed.
 ///
@@ -88,20 +179,34 @@ pub async fn run(config: Config) -> Result<(), BridgeError> {
 ///
 /// A rejection is an error, so that the check can gate the work it is meant to
 /// gate: the node's reason is logged and carried in
-/// [`BridgeError::ProposalRejected`], and the binary exits non-zero.
+/// [`BridgeError::ProposalRejected`], and the binary exits non-zero. A node
+/// that is still syncing is [`BridgeError::Syncing`], with its progress.
 pub async fn check_template(config: &Config) -> Result<(), BridgeError> {
     let node = NodeClient::new(&config.node)?;
-    let template = node.block_template(None).await?;
+    let network = connect(&node, config.node.network).await?;
+
+    let template = match node.block_template(None).await {
+        Ok(template) => template,
+        Err(error) if error.is_syncing() => {
+            let progress = match node.blockchain_info().await {
+                Ok(info) => info.progress(),
+                Err(_) => error.to_string(),
+            };
+
+            return Err(BridgeError::Syncing { progress });
+        }
+        Err(error) => return Err(error.into()),
+    };
 
     tracing::info!(
-        network = ?node.network(),
+        %network,
         height = template.height,
         transactions = template.transactions.len(),
         previous_block = %template.previous_block_hash,
         "fetched a template",
     );
 
-    let target = header::check_template(&template, node.network())?;
+    let target = header::check_template(&template, network)?;
     tracing::info!(target = %format_args!("{target:#x}"), "the template agrees with itself");
 
     let prefix = HeaderPrefix::new(&template, [0u8; EXTRA_NONCE_LEN])?;
@@ -133,6 +238,7 @@ pub async fn check_template(config: &Config) -> Result<(), BridgeError> {
 /// process supervisor.
 async fn template_task(
     node: Arc<NodeClient>,
+    network: Network,
     mining: MiningConfig,
     stratum: StratumConfig,
     work_tx: watch::Sender<Option<Arc<Work>>>,
@@ -142,6 +248,7 @@ async fn template_task(
     let mut long_poll_id: Option<String> = None;
     let mut previous_tip: Option<[u8; 32]> = None;
     let mut generation: u64 = 0;
+    let mut waiting_for_sync = false;
 
     loop {
         let sent = long_poll_id.clone();
@@ -153,12 +260,22 @@ async fn template_task(
                 tracing::info!(seconds, "no new work from the node, asking again");
                 continue;
             }
+            Err(error) if error.is_syncing() => {
+                waiting_for_sync = true;
+                log_sync_progress(&node).await;
+                sleep_secs(mining.retry_interval_secs).await;
+                continue;
+            }
             Err(error) => {
-                tracing::warn!(%error, "could not get a block template, will retry");
+                log_node_not_ready(&error);
                 sleep_secs(mining.retry_interval_secs).await;
                 continue;
             }
         };
+
+        if std::mem::take(&mut waiting_for_sync) {
+            tracing::info!("Node synced, serving work at height {}", template.height);
+        }
 
         let repeated = mining.long_poll && sent.is_some() && sent == template.long_poll_id;
 
@@ -180,7 +297,16 @@ async fn template_task(
             );
         }
 
-        match build_work(&node, template, &mut seeds, &stratum, generation + 1).await {
+        match build_work(
+            &node,
+            network,
+            template,
+            &mut seeds,
+            &stratum,
+            generation + 1,
+        )
+        .await
+        {
             Ok(work) => {
                 generation += 1;
 
@@ -207,7 +333,7 @@ async fn template_task(
                 }
             }
             Err(error) => {
-                tracing::error!(%error, "could not use the node's block template");
+                tracing::error!("{error}");
                 sleep_secs(mining.retry_interval_secs).await;
                 continue;
             }
@@ -222,12 +348,13 @@ async fn template_task(
 /// Turns a template into work, fetching the RandomX key if it is not cached.
 async fn build_work(
     node: &NodeClient,
+    network: Network,
     template: BlockTemplate,
     seeds: &mut HashMap<u32, [u8; 32]>,
     stratum: &StratumConfig,
     generation: u64,
 ) -> Result<Work, BridgeError> {
-    let network_target = header::check_template(&template, node.network())?;
+    let network_target = header::check_template(&template, network)?;
     let seed_hash = seed_hash(node, &template, seeds).await?;
 
     Ok(Work {

@@ -1,26 +1,38 @@
 # zecnero-bridge configuration.
 #
-# Every value below is the default. Point a miner at `stratum.listen_addr` with
-# `--algo rx/zecnero`.
+# Every value below is the default, and a missing key keeps its default, so a
+# file only needs the lines you change. Without any file the bridge runs on
+# these defaults. Full reference: docs/config.md.
+#
+# Point the miner at stratum.listen_addr with `--algo rx/zecnero`. The block
+# pays the miner_address in zecnerod.toml, not anything the miner sends.
+#
+# There is no network setting: the bridge asks zecnerod which network it is on.
 
 [node]
-# The network the node is on: Mainnet, Testnet or Regtest. It fixes the
-# proof-of-work limit a template is held to. Regtest's is far above the
-# PoWLimit of specification section 5.2, so a Regtest node needs this set or
-# every one of its templates is refused.
-network = "Mainnet"
-
-# The node's JSON-RPC endpoint. Plain HTTP: the bridge does no TLS.
-# Mainnet is 8732, Testnet 18732 (specification section 5.13).
+# zecnerod's JSON-RPC endpoint, which is [rpc] listen_addr in zecnerod.toml.
+# Plain HTTP. Mainnet is 8732, Testnet and Regtest 18732.
 rpc_url = "http://127.0.0.1:18732"
 
-# Zebra writes `.cookie` into its cache directory when cookie authentication is
-# on, which it is by default. Set this, or rpc_user and rpc_password.
+# zecnerod's RPC cookie, <[rpc] cookie_dir>/.cookie. Unset means zecnerod's
+# default: ~/.cache/zebra/.cookie on Linux, ~/Library/Caches/zebra/.cookie on
+# macOS, %LOCALAPPDATA%\zebra\.cookie on Windows. If the file is missing the
+# bridge connects without credentials, for a node with enable_cookie_auth = false.
 # cookie_path = "/home/you/.cache/zebra/.cookie"
-# rpc_user = ""
-# rpc_password = ""
 
+# A user name and password instead of the cookie. Both or neither.
+# rpc_user = "user"
+# rpc_password = "password"
+
+# Refuse a node that is not on this network: "Mainnet", "Testnet" or
+# "Regtest". Unset means use the node's network.
+# network = "Testnet"
+
+# Seconds to wait for an ordinary RPC call.
 timeout_secs = 10
+
+# Seconds to let the node hold a long poll open. The node answers as soon as
+# there is new work, so on a quiet chain it holds the call for a long time.
 long_poll_timeout_secs = 3600
 
 [mining]
@@ -28,19 +40,22 @@ long_poll_timeout_secs = 3600
 # mempool changes instead of on a timer.
 long_poll = true
 
-# How long to wait between templates with long polling off, and the shortest
-# gap between templates with it on.
+# Seconds between templates with long polling off, and the shortest gap
+# between templates with it on.
 poll_interval_secs = 10
 
-# How long to wait after a failed call. The node may be starting or syncing.
+# Seconds to wait after a failed call, or between sync progress checks.
 retry_interval_secs = 5
 
 [stratum]
+# Where miners connect. 127.0.0.1 accepts miners on this machine only; use
+# 0.0.0.0:3333 for miners on other machines on your network.
 listen_addr = "127.0.0.1:3333"
 
 # How many recent jobs to keep, across every connection.
 keep_jobs = 32
 
+# How many miners may be connected at once.
 max_connections = 32
 
 # An easier target to issue jobs at, as a stratum difficulty. Unset means the

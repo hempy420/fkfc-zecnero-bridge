@@ -3,17 +3,31 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
 #[cfg(test)]
 mod tests;
 
+/// The file the bridge reads when no `--config` is given.
+pub const DEFAULT_CONFIG_FILE: &str = "zecnero-bridge.toml";
+
+/// The configuration `zecnero-bridge generate` prints: every field, its
+/// default, and what it does.
+///
+/// It is the example file shipped in the repository, so the two cannot drift
+/// apart, and a test holds it to [`Config::default`].
+pub const GENERATED_CONFIG: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/zecnero-bridge.toml"));
+
 /// A configuration file that could not be used.
 #[derive(Debug, Error)]
 pub enum ConfigError {
     /// The file could not be read.
-    #[error("could not read {path}: {source}")]
+    #[error(
+        "could not read {path}: {source}. Check the path, or write a config with: \
+         zecnero-bridge generate -o {path}"
+    )]
     Read {
         /// The file the bridge looked for.
         path: PathBuf,
@@ -22,26 +36,31 @@ pub enum ConfigError {
     },
 
     /// The file is not valid TOML, or does not describe a configuration.
-    #[error("could not parse {path}: {source}")]
+    #[error(
+        "could not parse {path}{location}: {message}. Fix that line, or compare the file with \
+         the output of: zecnero-bridge generate"
+    )]
     Parse {
         /// The file that was read.
         path: PathBuf,
-        /// What was wrong with it.
-        source: toml::de::Error,
+        /// ` at line N`, when the parser knows where the problem is.
+        location: String,
+        /// What was wrong, on one line.
+        message: String,
     },
 }
 
 /// The network a node is on.
 ///
-/// The bridge is told this rather than asking the node. `getblocktemplate`
-/// does not carry the network, and the one call that does would be a fourth
-/// method in a contract that has three; more to the point, a consensus limit
-/// taken from a node's own word can be relaxed by misconfiguring that node.
-/// Mainnet is the default because it is the strictest of the three.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+/// It fixes the proof-of-work limit the bridge holds the node's templates to.
+/// The bridge asks the node which network it is on (see
+/// [`crate::node::NodeClient::detect_network`]). A configuration may also name
+/// it in `node.network`, which then has to agree with the node: that keeps
+/// the stricter limit for an operator who wants a misconfigured node refused
+/// rather than followed.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub enum Network {
     /// The Zecnero main network.
-    #[default]
     Mainnet,
 
     /// The public test network.
@@ -52,10 +71,41 @@ pub enum Network {
     Regtest,
 }
 
+impl std::fmt::Display for Network {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Mainnet => "Mainnet",
+            Self::Testnet => "Testnet",
+            Self::Regtest => "Regtest",
+        })
+    }
+}
+
+/// A key the bridge accepts and does not use.
+///
+/// A top-level `network` is what people write by analogy with `zecnerod.toml`.
+/// Refusing it would stop the bridge over a value it has no use for, since the
+/// network comes from the node.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Ignored;
+
+impl<'de> Deserialize<'de> for Ignored {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+
+        Ok(Self)
+    }
+}
+
 /// The bridge's configuration.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    /// A top-level `network`, which is accepted and ignored: the network comes
+    /// from the node.
+    #[serde(skip_serializing)]
+    pub network: Option<Ignored>,
+
     /// How to reach the node.
     pub node: NodeConfig,
 
@@ -74,31 +124,89 @@ impl Config {
             source,
         })?;
 
-        toml::from_str(&contents).map_err(|source| ConfigError::Parse {
-            path: path.to_path_buf(),
-            source,
+        Self::parse(path, &contents)
+    }
+
+    /// Reads the default configuration file if there is one, and otherwise
+    /// returns the defaults.
+    ///
+    /// Returns whether a file was read, so the caller can say which it was.
+    pub fn load_or_default(path: &Path) -> Result<(Self, bool), ConfigError> {
+        match std::fs::read_to_string(path) {
+            Ok(contents) => Ok((Self::parse(path, &contents)?, true)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok((Self::default(), false))
+            }
+            Err(source) => Err(ConfigError::Read {
+                path: path.to_path_buf(),
+                source,
+            }),
+        }
+    }
+
+    /// Parses the contents of the file at `path`.
+    fn parse(path: &Path, contents: &str) -> Result<Self, ConfigError> {
+        toml::from_str(contents).map_err(|error| {
+            // The parser's own message quotes the offending line over several
+            // lines of output; the line number says the same thing in one.
+            let location = error
+                .span()
+                .map(|span| {
+                    let line = contents[..span.start.min(contents.len())]
+                        .matches('\n')
+                        .count()
+                        + 1;
+                    format!(" at line {line}")
+                })
+                .unwrap_or_default();
+
+            ConfigError::Parse {
+                path: path.to_path_buf(),
+                location,
+                message: one_line(error.message()),
+            }
         })
     }
+}
+
+/// Joins a message's lines, so that every error the bridge prints is one line.
+pub(crate) fn one_line(message: &str) -> String {
+    message
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Where `zecnerod` writes its RPC cookie when `[rpc] cookie_dir` is not set.
+///
+/// `zecnerod`'s `cookie_dir` defaults to `dirs::cache_dir()` joined with
+/// `zebra` on every network (`zebra-chain/src/common.rs`,
+/// `default_cache_dir`), and the file in it is `.cookie`
+/// (`zebra-rpc/src/server/cookie.rs`). `None` when the platform has no cache
+/// directory, where `zecnerod` would fall back to its working directory, which
+/// the bridge cannot know.
+pub fn default_cookie_path() -> Option<PathBuf> {
+    dirs::cache_dir().map(|dir| dir.join("zebra").join(".cookie"))
 }
 
 /// How to reach the node.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct NodeConfig {
-    /// The network the node is on, which fixes the proof-of-work limit its
-    /// templates are held to.
+    /// The network the node must be on, or `None` to take the node's own.
     ///
-    /// Regtest's limit is far above the `PoWLimit` of specification section
-    /// 5.2, so a Regtest template is refused on any other setting
-    /// (`docs/plans/spec-revision-regtest.md`).
-    pub network: Network,
+    /// Set, it has to match the network the node reports, or the bridge stops.
+    pub network: Option<Network>,
 
     /// The node's JSON-RPC endpoint. Plain HTTP: the bridge is a loopback or
     /// local network service and does no TLS.
     pub rpc_url: String,
 
-    /// The node's RPC cookie file, `<cookie_dir>/.cookie`, which Zebra writes
-    /// when cookie authentication is on.
+    /// The node's RPC cookie file, `<cookie_dir>/.cookie`, which `zecnerod`
+    /// writes when cookie authentication is on. `None` means the node's
+    /// default location, [`default_cookie_path`].
     pub cookie_path: Option<PathBuf>,
 
     /// A user name, for a node with cookie authentication off.
@@ -122,7 +230,7 @@ pub struct NodeConfig {
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
-            network: Network::Mainnet,
+            network: None,
             rpc_url: "http://127.0.0.1:18732".to_string(),
             cookie_path: None,
             rpc_user: None,

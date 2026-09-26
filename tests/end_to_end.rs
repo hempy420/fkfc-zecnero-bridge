@@ -13,6 +13,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 use zecnero_bridge::config::{Config, MiningConfig, Network, NodeConfig, StratumConfig};
+use zecnero_bridge::error::{BridgeError, EXIT_SYNCING, EXIT_UNREACHABLE};
+use zecnero_bridge::node::{NodeClient, TESTNET_GENESIS_HASH};
 
 /// The template fixture, the same one the unit tests use.
 const TEMPLATE_JSON: &str = include_str!("data/template.json");
@@ -216,19 +218,23 @@ async fn a_regtest_template_passes_the_check_on_regtest() {
     // PoWLimit of specification section 5.2.
     let (node_addr, _submitted) = mock_node_with(MockNodeOptions {
         template_target: TemplateTarget::Regtest,
+        chain: MockChain::Regtest,
         ..MockNodeOptions::default()
     })
     .await;
 
-    let config = Config {
-        node: NodeConfig {
-            network: Network::Regtest,
-            ..node_config(node_addr)
-        },
-        ..Config::default()
-    };
+    // Taken from the node, and also when the configuration names it.
+    for network in [None, Some(Network::Regtest)] {
+        let config = Config {
+            node: NodeConfig {
+                network,
+                ..node_config(node_addr)
+            },
+            ..Config::default()
+        };
 
-    zecnero_bridge::check_template(&config).await.unwrap();
+        zecnero_bridge::check_template(&config).await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -246,7 +252,10 @@ async fn a_regtest_template_is_refused_on_mainnet() {
         ..Config::default()
     };
 
-    assert_eq!(config.node.network, Network::Mainnet);
+    assert_eq!(
+        config.node.network, None,
+        "the network is the node's: Mainnet"
+    );
 
     let error = zecnero_bridge::check_template(&config)
         .await
@@ -259,18 +268,16 @@ async fn a_regtest_template_is_refused_on_mainnet() {
 async fn a_template_above_the_pow_limit_is_refused_on_every_specified_network() {
     // Specification section 5.5.1 on the networks the specification describes,
     // which the Regtest limit must not have loosened.
-    for network in [Network::Mainnet, Network::Testnet] {
+    for chain in [MockChain::Mainnet, MockChain::Testnet] {
         let (node_addr, _submitted) = mock_node_with(MockNodeOptions {
             template_target: TemplateTarget::AbovePowLimit,
+            chain,
             ..MockNodeOptions::default()
         })
         .await;
 
         let config = Config {
-            node: NodeConfig {
-                network,
-                ..node_config(node_addr)
-            },
+            node: node_config(node_addr),
             ..Config::default()
         };
 
@@ -295,6 +302,7 @@ async fn long_polling_against_a_node_without_a_longpollid_still_paces_itself() {
     let listen_addr = free_port().await;
     let config = Config {
         node: node_config(node_addr),
+        network: None,
         mining: MiningConfig {
             long_poll: true,
             poll_interval_secs: 60,
@@ -417,6 +425,246 @@ async fn a_cross_check_the_node_cannot_answer_still_issues_work() {
     assert!(counts.block_hashes() >= 1, "the check was attempted");
 }
 
+#[tokio::test]
+async fn the_network_comes_from_the_node_s_chain_and_genesis() {
+    // `zecnerod` says `test` on Regtest as well as the Testnet, so the
+    // genesis block tells them apart.
+    for (chain, expected) in [
+        (MockChain::Mainnet, Network::Mainnet),
+        (MockChain::Testnet, Network::Testnet),
+        (MockChain::Regtest, Network::Regtest),
+    ] {
+        let (node_addr, _submitted) = mock_node_with(MockNodeOptions {
+            chain,
+            ..MockNodeOptions::default()
+        })
+        .await;
+
+        let node = NodeClient::new(&node_config(node_addr)).unwrap();
+        let network = zecnero_bridge::connect(&node, None).await.unwrap();
+
+        assert_eq!(network, expected);
+        assert_eq!(node.network(), Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn a_configured_network_the_node_is_not_on_stops_the_bridge() {
+    let (node_addr, _submitted) = mock_node_with(MockNodeOptions {
+        chain: MockChain::Regtest,
+        ..MockNodeOptions::default()
+    })
+    .await;
+
+    let config = Config {
+        node: NodeConfig {
+            network: Some(Network::Testnet),
+            ..node_config(node_addr)
+        },
+        ..Config::default()
+    };
+
+    let error = zecnero_bridge::check_template(&config).await.unwrap_err();
+
+    assert!(matches!(
+        error,
+        BridgeError::NetworkMismatch {
+            configured: Network::Testnet,
+            node: Network::Regtest,
+        }
+    ));
+    assert!(error.to_string().contains("remove node.network"), "{error}");
+    assert_eq!(error.exit_code(), 1);
+
+    // The run mode stops too, rather than waiting on a node that will never
+    // be on the right network.
+    let run = tokio::time::timeout(
+        Duration::from_secs(5),
+        zecnero_bridge::run(Config {
+            stratum: StratumConfig {
+                listen_addr: free_port().await,
+                ..StratumConfig::default()
+            },
+            ..config
+        }),
+    )
+    .await
+    .expect("the bridge stops at once");
+
+    assert!(matches!(run, Err(BridgeError::NetworkMismatch { .. })));
+}
+
+#[tokio::test]
+async fn the_template_check_on_a_syncing_node_says_how_far_it_is() {
+    let (node_addr, _submitted) = mock_node_with(MockNodeOptions {
+        failing_templates: usize::MAX,
+        ..MockNodeOptions::default()
+    })
+    .await;
+
+    let config = Config {
+        node: node_config(node_addr),
+        ..Config::default()
+    };
+
+    let error = zecnero_bridge::check_template(&config).await.unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "Node is still syncing: height 4160 / 5000 (83%). Wait, then run --check-template again.",
+    );
+    assert_eq!(error.exit_code(), EXIT_SYNCING);
+}
+
+#[tokio::test]
+async fn the_template_check_on_a_node_that_is_not_running_says_to_start_it() {
+    let config = Config {
+        node: node_config(free_port().await),
+        ..Config::default()
+    };
+
+    let error = zecnero_bridge::check_template(&config).await.unwrap_err();
+    let message = error.to_string();
+
+    assert!(
+        message.starts_with("Can't reach zecnerod at http://127.0.0.1:"),
+        "{message}"
+    );
+    assert!(
+        message.ends_with(
+            "Start it, with listen_addr = \"127.0.0.1:18732\" under [rpc] in zecnerod.toml."
+        ),
+        "{message}",
+    );
+    assert!(!message.contains('\n'));
+    assert_eq!(error.exit_code(), EXIT_UNREACHABLE);
+}
+
+#[tokio::test]
+async fn the_template_check_on_a_node_without_a_miner_address_names_the_setting() {
+    let (node_addr, _submitted) = mock_node_with(MockNodeOptions {
+        no_miner_address: true,
+        ..MockNodeOptions::default()
+    })
+    .await;
+
+    let config = Config {
+        node: node_config(node_addr),
+        ..Config::default()
+    };
+
+    let error = zecnero_bridge::check_template(&config).await.unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "The node has no miner address: set miner_address under [mining] in zecnerod.toml \
+         (for example miner_address = \"nm...\") and restart zecnerod",
+    );
+    assert_eq!(error.exit_code(), 1);
+}
+
+#[tokio::test]
+async fn the_bridge_waits_for_a_syncing_node_instead_of_exiting() {
+    // The tester's bridge exited on `mempool is not active`, and a retry a few
+    // seconds later worked.
+    let (node_addr, _submitted, counts) = mock_node_counting(MockNodeOptions {
+        failing_templates: 2,
+        ..MockNodeOptions::default()
+    })
+    .await;
+    let stratum_addr = bridge(node_addr).await;
+
+    let mut miner = Miner::connect(stratum_addr).await;
+    let job = miner.login().await;
+
+    assert_eq!(job["height"], 4161);
+    assert_eq!(counts.failed_templates(), 2);
+}
+
+#[tokio::test]
+async fn a_node_with_cookie_authentication_off_needs_no_credentials() {
+    let (node_addr, _submitted, counts) = mock_node_counting(MockNodeOptions::default()).await;
+
+    let config = Config {
+        node: NodeConfig {
+            rpc_url: format!("http://{node_addr}"),
+            cookie_path: Some(temp_path("no-cookie").join(".cookie")),
+            timeout_secs: 5,
+            ..NodeConfig::default()
+        },
+        ..Config::default()
+    };
+
+    zecnero_bridge::check_template(&config).await.unwrap();
+
+    assert!(counts.requests() > 0);
+    assert_eq!(
+        counts.authorized(),
+        0,
+        "no Authorization header without credentials"
+    );
+}
+
+#[tokio::test]
+async fn a_cookie_written_after_the_bridge_started_is_picked_up() {
+    // The bridge may start before the node, which writes its cookie when its
+    // RPC server starts. The first call is refused, and the retry reads it.
+    let (node_addr, _submitted, counts) = mock_node_counting(MockNodeOptions {
+        required_auth: Some(("__cookie__", "c2VjcmV0")),
+        ..MockNodeOptions::default()
+    })
+    .await;
+
+    let dir = temp_path("late-cookie");
+    let cookie = dir.join(".cookie");
+    let config = Config {
+        node: NodeConfig {
+            rpc_url: format!("http://{node_addr}"),
+            cookie_path: Some(cookie.clone()),
+            timeout_secs: 5,
+            ..NodeConfig::default()
+        },
+        ..Config::default()
+    };
+
+    let node = NodeClient::new(&config.node).unwrap();
+
+    // No cookie yet: refused, with the path to fix.
+    let error = zecnero_bridge::connect(&node, None).await.unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains(&cookie.display().to_string()), "{message}");
+    assert!(message.contains("node.cookie_path"), "{message}");
+
+    std::fs::write(&cookie, "__cookie__:c2VjcmV0").unwrap();
+
+    assert_eq!(
+        zecnero_bridge::connect(&node, None).await.unwrap(),
+        Network::Mainnet
+    );
+    assert!(counts.authorized() > 0);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A fresh directory under the system's temporary directory.
+fn temp_path(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "zecnero-bridge-{name}-{}-{}",
+        std::process::id(),
+        rand_suffix(),
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    dir
+}
+
+/// A suffix that keeps concurrent tests apart.
+fn rand_suffix() -> u64 {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    NEXT.fetch_add(1, AtomicOrdering::SeqCst) as u64
+}
+
 /// A scripted miner.
 struct Miner {
     /// Lines from the bridge.
@@ -470,7 +718,8 @@ impl Miner {
 
     /// Logs in and returns the first job, waiting for the bridge to have work.
     async fn login(&mut self) -> Value {
-        for _ in 0..100 {
+        // Long enough for a bridge that retries a syncing node every second.
+        for _ in 0..300 {
             let reply = self
                 .call(
                     "login",
@@ -575,6 +824,7 @@ async fn bridge_polling_every(node_addr: SocketAddr, poll_interval_secs: u64) ->
 
     let config = Config {
         node: node_config(node_addr),
+        network: None,
         mining: MiningConfig {
             long_poll: false,
             poll_interval_secs,
@@ -699,6 +949,34 @@ struct MockNodeOptions {
 
     /// Whether `getblockhash` fails, as it does while the node is unwell.
     block_hash_fails: bool,
+
+    /// The network `getblockchaininfo` and the genesis block say the node is on.
+    chain: MockChain,
+
+    /// How many template requests fail with `mempool is not active` before
+    /// the node has synced.
+    failing_templates: usize,
+
+    /// Whether the node has no `miner_address`.
+    no_miner_address: bool,
+
+    /// The user and password the node insists on, or `None` for a node with
+    /// cookie authentication off.
+    required_auth: Option<(&'static str, &'static str)>,
+}
+
+/// The network a mock node is on.
+#[derive(Clone, Copy, Default)]
+enum MockChain {
+    /// `chain: "main"`.
+    #[default]
+    Mainnet,
+
+    /// `chain: "test"`, with the Testnet's genesis block.
+    Testnet,
+
+    /// `chain: "test"`, with some other genesis block, as `zecnerod` reports Regtest.
+    Regtest,
 }
 
 /// How often a mock node has answered the calls a test watches.
@@ -707,8 +985,17 @@ struct Counts {
     /// Templates served in template mode.
     templates: Arc<AtomicUsize>,
 
-    /// `getblockhash` calls, answered or failed.
+    /// `getblockhash` calls for the seed block, answered or failed.
     block_hashes: Arc<AtomicUsize>,
+
+    /// Template requests refused because the node is syncing.
+    failed_templates: Arc<AtomicUsize>,
+
+    /// Requests of any kind.
+    requests: Arc<AtomicUsize>,
+
+    /// Requests that carried an Authorization header.
+    authorized: Arc<AtomicUsize>,
 }
 
 impl Counts {
@@ -720,6 +1007,21 @@ impl Counts {
     /// `getblockhash` calls so far.
     fn block_hashes(&self) -> usize {
         self.block_hashes.load(AtomicOrdering::SeqCst)
+    }
+
+    /// Template requests refused so far.
+    fn failed_templates(&self) -> usize {
+        self.failed_templates.load(AtomicOrdering::SeqCst)
+    }
+
+    /// Requests so far.
+    fn requests(&self) -> usize {
+        self.requests.load(AtomicOrdering::SeqCst)
+    }
+
+    /// Requests with an Authorization header so far.
+    fn authorized(&self) -> usize {
+        self.authorized.load(AtomicOrdering::SeqCst)
     }
 
     /// Waits for the node to have served `count` templates.
@@ -783,15 +1085,70 @@ async fn serve_node(
     options: MockNodeOptions,
 ) {
     loop {
-        let Some(request) = read_http_request(&mut stream).await else {
+        let Some((headers, request)) = read_http_request(&mut stream).await else {
             return;
         };
+
+        counts.requests.fetch_add(1, AtomicOrdering::SeqCst);
+        let authorization = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("authorization: basic "))
+            .map(|value| value.trim().to_string());
+
+        if authorization.is_some() {
+            counts.authorized.fetch_add(1, AtomicOrdering::SeqCst);
+        }
+
+        if let Some((user, password)) = options.required_auth {
+            let expected = base64_encode(format!("{user}:{password}").as_bytes()).to_lowercase();
+
+            if authorization.as_deref() != Some(expected.as_str()) {
+                let response = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
+
+                if stream.write_all(response.as_bytes()).await.is_err() {
+                    return;
+                }
+
+                continue;
+            }
+        }
 
         let method = request["method"].as_str().unwrap_or_default();
         let params = &request["params"];
         let mut error = Value::Null;
 
         let result = match method {
+            "getblockchaininfo" => json!({
+                "chain": match options.chain {
+                    MockChain::Mainnet => "main",
+                    MockChain::Testnet | MockChain::Regtest => "test",
+                },
+                "blocks": 4160,
+                "estimatedheight": 5000,
+            }),
+            "getblocktemplate"
+                if params[0]["mode"] != "proposal"
+                    && counts.failed_templates.load(AtomicOrdering::SeqCst)
+                        < options.failing_templates =>
+            {
+                counts.failed_templates.fetch_add(1, AtomicOrdering::SeqCst);
+                error = json!({
+                    "code": 0,
+                    "message": "mempool is not active: wait for Zebra to sync to the tip",
+                });
+                Value::Null
+            }
+            "getblocktemplate" if params[0]["mode"] != "proposal" && options.no_miner_address => {
+                error = json!({
+                    "code": 0,
+                    "message": "set miner_address under [mining] in zecnerod.toml (for example miner_address = \"nm...\") and restart zecnerod",
+                });
+                Value::Null
+            }
+            "getblockhash" if params[0] == 0 => match options.chain {
+                MockChain::Testnet => json!(TESTNET_GENESIS_HASH),
+                MockChain::Mainnet | MockChain::Regtest => json!("0e".repeat(32)),
+            },
             "getblocktemplate" => {
                 if params[0]["mode"] == "proposal" {
                     match options.rejection {
@@ -881,8 +1238,8 @@ async fn serve_node(
     }
 }
 
-/// Reads one HTTP request and returns its JSON body.
-async fn read_http_request(stream: &mut TcpStream) -> Option<Value> {
+/// Reads one HTTP request and returns its lower-cased headers and its JSON body.
+async fn read_http_request(stream: &mut TcpStream) -> Option<(String, Value)> {
     let mut buffer = Vec::new();
 
     let headers_end = loop {
@@ -921,7 +1278,32 @@ async fn read_http_request(stream: &mut TcpStream) -> Option<Value> {
         buffer.extend_from_slice(&chunk[..read]);
     }
 
-    serde_json::from_slice(&buffer[headers_end..headers_end + length]).ok()
+    let body = serde_json::from_slice(&buffer[headers_end..headers_end + length]).ok()?;
+
+    Some((headers, body))
+}
+
+/// Standard base64, for the Authorization header a mock node expects.
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, byte)| n | u32::from(*byte) << (16 - 8 * i));
+
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+
+    out
 }
 
 /// The first index of `needle` in `haystack`.

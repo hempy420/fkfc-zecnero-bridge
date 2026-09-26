@@ -44,13 +44,129 @@ fn a_missing_cookie_names_the_path_it_looked_for() {
 }
 
 #[test]
-fn a_node_with_no_credentials_at_all_is_refused() {
-    let config = NodeConfig::default();
+fn a_missing_cookie_means_no_credentials_rather_than_an_error() {
+    // A node with `enable_cookie_auth = false` writes no cookie and wants no
+    // credentials, and a node that has not started yet has not written one.
+    let config = NodeConfig {
+        cookie_path: Some(PathBuf::from("/nonexistent/.cookie")),
+        ..NodeConfig::default()
+    };
+
+    let client = NodeClient::new(&config).unwrap();
+
+    assert!(client.credentials.read().unwrap().is_none());
+    assert!(
+        client.network().is_none(),
+        "the network comes from the node"
+    );
+}
+
+#[test]
+fn half_a_user_and_password_is_refused() {
+    let config = NodeConfig {
+        rpc_user: Some("zecnero".to_string()),
+        ..NodeConfig::default()
+    };
 
     assert!(matches!(
         NodeClient::new(&config),
-        Err(NodeError::NoCredentials)
+        Err(NodeError::HalfCredentials)
     ));
+}
+
+#[test]
+fn rpc_errors_are_sorted_into_what_a_user_can_do() {
+    // The launch build's text, and the one that names the setting.
+    for message in [
+        "miner parameters are required for get_block_template",
+        "set miner_address under [mining] in zecnerod.toml (for example miner_address = \"nm...\") and restart zecnerod",
+    ] {
+        let error = NodeError::from_rpc("getblocktemplate", 0, message.to_string());
+        assert!(matches!(error, NodeError::NoMinerAddress), "{error}");
+        assert!(error.to_string().contains("set miner_address under [mining]"));
+    }
+
+    for (code, message) in [
+        (
+            0,
+            "mempool is not active: wait for Zebra to sync to the tip",
+        ),
+        (
+            -10,
+            "Zebra has not synced to the chain tip, estimated distance: 5",
+        ),
+        (0, "no chain tip available yet"),
+        (
+            0,
+            "state is empty: wait for Zebra to sync before submitting a proposal",
+        ),
+    ] {
+        let error = NodeError::from_rpc("getblocktemplate", code, message.to_string());
+        assert!(error.is_syncing(), "{message}");
+    }
+
+    let error = NodeError::from_rpc("getblockhash", -8, "Block not found".to_string());
+    assert!(matches!(error, NodeError::Rpc { code: -8, .. }));
+}
+
+#[test]
+fn sync_progress_never_claims_100_percent() {
+    let info = |blocks, estimated_height| BlockchainInfo {
+        chain: "test".to_string(),
+        blocks,
+        estimated_height,
+    };
+
+    assert_eq!(info(250, Some(1000)).progress(), "height 250 / 1000 (25%)");
+
+    // At or past the estimate, the node may still be catching up: only a
+    // template says it is done.
+    assert_eq!(
+        info(1000, Some(1000)).progress(),
+        "height 1000 / 1000 (99%)"
+    );
+    assert_eq!(
+        info(1010, Some(1000)).progress(),
+        "height 1010 / 1010 (99%)"
+    );
+    assert_eq!(info(0, None).progress(), "height 0 / 0 (0%)");
+}
+
+#[test]
+fn every_node_error_a_new_user_can_hit_is_one_line_saying_what_to_do() {
+    let errors = [
+        NodeError::Unreachable {
+            url: "http://127.0.0.1:18732".to_string(),
+            reason: "Connection refused (os error 111)".to_string(),
+        },
+        NodeError::NoMinerAddress,
+        NodeError::HalfCredentials,
+        NodeError::MalformedCookie(PathBuf::from("/x/.cookie")),
+        NodeError::Unauthorized("set node.cookie_path".to_string()),
+        NodeError::UnknownChain("zcash".to_string()),
+        NodeError::Syncing("mempool is not active".to_string()),
+    ];
+
+    for error in errors {
+        let message = error.to_string();
+        assert!(!message.contains('\n'), "{message}");
+        assert!(
+            ["Start", "set", "Set", "Use", "Wait"]
+                .iter()
+                .any(|verb| message.contains(verb)),
+            "{message} does not say what to do",
+        );
+    }
+
+    assert_eq!(
+        NodeError::Unreachable {
+            url: "http://127.0.0.1:18732".to_string(),
+            reason: "Connection refused (os error 111)".to_string(),
+        }
+        .to_string(),
+        "Can't reach zecnerod at http://127.0.0.1:18732: Connection refused (os error 111). \
+         Start it, with listen_addr = \"127.0.0.1:18732\" under [rpc] in zecnerod.toml.",
+    );
 }
 
 #[test]
