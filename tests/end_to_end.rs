@@ -569,6 +569,32 @@ async fn the_template_check_on_a_syncing_node_says_how_far_it_is() {
 }
 
 #[tokio::test]
+async fn the_template_check_on_a_synced_node_waiting_for_its_mempool_says_so() {
+    // `zecnerod` refuses templates for a minute or two after it reaches the
+    // tip, until its mempool starts.
+    let (node_addr, _submitted) = mock_node_with(MockNodeOptions {
+        failing_templates: usize::MAX,
+        at_tip: true,
+        ..MockNodeOptions::default()
+    })
+    .await;
+
+    let config = Config {
+        node: node_config(node_addr),
+        ..Config::default()
+    };
+
+    let error = zecnero_bridge::check_template(&config).await.unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "Node synced, waiting for the mempool to start (height 5000). Wait, then run \
+         --check-template again.",
+    );
+    assert_eq!(error.exit_code(), EXIT_SYNCING);
+}
+
+#[tokio::test]
 async fn the_template_check_on_a_node_that_is_not_running_says_to_start_it() {
     let config = Config {
         node: node_config(free_port().await),
@@ -1022,6 +1048,9 @@ struct MockNodeOptions {
     /// Whether the node has no `miner_address`.
     no_miner_address: bool,
 
+    /// Whether `getblockchaininfo` puts the node at its estimated tip.
+    at_tip: bool,
+
     /// The user and password the node insists on, or `None` for a node with
     /// cookie authentication off.
     required_auth: Option<(&'static str, &'static str)>,
@@ -1185,7 +1214,7 @@ async fn serve_node(
                     MockChain::Mainnet => "main",
                     MockChain::Testnet | MockChain::Regtest => "test",
                 },
-                "blocks": 4160,
+                "blocks": if options.at_tip { 5000 } else { 4160 },
                 "estimatedheight": 5000,
             }),
             "getblocktemplate"

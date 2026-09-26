@@ -133,6 +133,52 @@ fn sync_progress_never_claims_100_percent() {
 }
 
 #[test]
+fn a_synced_node_whose_mempool_has_not_started_is_not_shown_as_syncing() {
+    let info = |blocks, estimated_height| BlockchainInfo {
+        chain: "test".to_string(),
+        blocks,
+        estimated_height: Some(estimated_height),
+    };
+    let mempool = NodeError::from_rpc(
+        "getblocktemplate",
+        0,
+        "mempool is not active: wait for Zebra to sync to the tip".to_string(),
+    );
+    assert!(mempool.is_mempool_inactive());
+
+    // At the estimate, or within two blocks of it: synced.
+    for (blocks, estimate) in [(5000, 5000), (4998, 5000), (5003, 5000)] {
+        let state = info(blocks, estimate).sync_state(mempool.is_mempool_inactive());
+
+        assert_eq!(state, SyncState::MempoolStarting { height: blocks });
+        assert_eq!(
+            state.waiting_line(),
+            format!("Node synced, waiting for the mempool to start (height {blocks})"),
+        );
+        assert_eq!(state.status(), state.waiting_line());
+    }
+
+    // Further behind: still syncing, with the percentage.
+    let state = info(4997, 5000).sync_state(true);
+    assert_eq!(
+        state.waiting_line(),
+        "Waiting for node to sync: height 4997 / 5000 (99%)"
+    );
+    assert_eq!(
+        state.status(),
+        "Node is still syncing: height 4997 / 5000 (99%)"
+    );
+
+    // Not synced for another reason: the percentage, even at the estimate.
+    let not_synced = NodeError::from_rpc("getblocktemplate", -10, "not synced".to_string());
+    assert!(!not_synced.is_mempool_inactive());
+    assert_eq!(
+        info(5000, 5000).sync_state(false).waiting_line(),
+        "Waiting for node to sync: height 5000 / 5000 (99%)"
+    );
+}
+
+#[test]
 fn every_node_error_a_new_user_can_hit_is_one_line_saying_what_to_do() {
     let errors = [
         NodeError::Unreachable {

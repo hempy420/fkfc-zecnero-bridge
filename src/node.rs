@@ -197,6 +197,12 @@ impl NodeError {
         matches!(self, Self::Syncing(_))
     }
 
+    /// Whether the node refused a template because its mempool is not active,
+    /// which it also says for a while after it reaches the tip.
+    pub fn is_mempool_inactive(&self) -> bool {
+        matches!(self, Self::Syncing(message) if message.contains("mempool is not active"))
+    }
+
     /// Whether the node could not be reached at all.
     pub fn is_unreachable(&self) -> bool {
         matches!(self, Self::Unreachable { .. })
@@ -250,6 +256,29 @@ impl BlockchainInfo {
         self.estimated_height.unwrap_or(0).max(self.blocks)
     }
 
+    /// Whether the node has reached its estimate of the network's tip, give or
+    /// take two blocks, which is as close as an estimate from block times gets.
+    pub fn is_at_tip(&self) -> bool {
+        self.blocks.saturating_add(2) >= self.target_height()
+    }
+
+    /// Why a node that refused a template is not ready.
+    ///
+    /// After the initial sync, `zecnerod` keeps saying its mempool is not
+    /// active for a minute or two while its height already matches the tip, so
+    /// a percentage there would show a finished sync as unfinished.
+    pub fn sync_state(&self, mempool_inactive: bool) -> SyncState {
+        if mempool_inactive && self.is_at_tip() {
+            SyncState::MempoolStarting {
+                height: self.blocks,
+            }
+        } else {
+            SyncState::Syncing {
+                progress: self.progress(),
+            }
+        }
+    }
+
     /// `height X / Y (Z%)`, for a node that has not served a template yet.
     ///
     /// The percentage stops at 99: a node whose estimate it has reached may
@@ -263,6 +292,42 @@ impl BlockchainInfo {
         };
 
         format!("height {} / {} ({percent}%)", self.blocks, target)
+    }
+}
+
+/// Where a node that has no template yet is.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SyncState {
+    /// Still catching up with the network.
+    Syncing {
+        /// `height X / Y (Z%)`.
+        progress: String,
+    },
+
+    /// At the tip, with the mempool not started yet.
+    MempoolStarting {
+        /// The node's height.
+        height: u32,
+    },
+}
+
+impl SyncState {
+    /// The line the running bridge logs while it waits.
+    pub fn waiting_line(&self) -> String {
+        match self {
+            Self::Syncing { progress } => format!("Waiting for node to sync: {progress}"),
+            Self::MempoolStarting { height } => {
+                format!("Node synced, waiting for the mempool to start (height {height})")
+            }
+        }
+    }
+
+    /// The state as `--check-template` reports it.
+    pub fn status(&self) -> String {
+        match self {
+            Self::Syncing { progress } => format!("Node is still syncing: {progress}"),
+            Self::MempoolStarting { .. } => self.waiting_line(),
+        }
     }
 }
 

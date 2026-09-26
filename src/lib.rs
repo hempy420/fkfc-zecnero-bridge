@@ -162,10 +162,14 @@ fn log_node_not_ready(error: &NodeError) {
 }
 
 /// Says how far the node has synced, in the line
-/// `Waiting for node to sync: height X / Y (Z%)`.
-async fn log_sync_progress(node: &NodeClient) {
+/// `Waiting for node to sync: height X / Y (Z%)`, or that it has synced and
+/// its mempool has not started yet.
+async fn log_sync_progress(node: &NodeClient, error: &NodeError) {
     match node.blockchain_info().await {
-        Ok(info) => tracing::info!("Waiting for node to sync: {}", info.progress()),
+        Ok(info) => tracing::info!(
+            "{}",
+            info.sync_state(error.is_mempool_inactive()).waiting_line()
+        ),
         Err(error) => log_node_not_ready(&error),
     }
 }
@@ -188,12 +192,12 @@ pub async fn check_template(config: &Config) -> Result<(), BridgeError> {
     let template = match node.block_template(None).await {
         Ok(template) => template,
         Err(error) if error.is_syncing() => {
-            let progress = match node.blockchain_info().await {
-                Ok(info) => info.progress(),
-                Err(_) => error.to_string(),
+            let status = match node.blockchain_info().await {
+                Ok(info) => info.sync_state(error.is_mempool_inactive()).status(),
+                Err(_) => format!("Node is still syncing ({error})"),
             };
 
-            return Err(BridgeError::Syncing { progress });
+            return Err(BridgeError::Syncing { status });
         }
         Err(error) => return Err(error.into()),
     };
@@ -262,7 +266,7 @@ async fn template_task(
             }
             Err(error) if error.is_syncing() => {
                 waiting_for_sync = true;
-                log_sync_progress(&node).await;
+                log_sync_progress(&node, &error).await;
                 sleep_secs(mining.retry_interval_secs).await;
                 continue;
             }

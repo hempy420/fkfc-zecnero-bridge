@@ -127,8 +127,13 @@ every `retry_interval_secs` and says why:
 ```
 Waiting for zecnerod at http://127.0.0.1:18732: Connection refused (os error 111)
 Waiting for node to sync: height 1200 / 4000 (30%)
+Node synced, waiting for the mempool to start (height 4000)
 Node synced, serving work at height 4001
 ```
+
+zecnerod refuses templates with `mempool is not active` for a minute or two
+after it reaches the tip. While it does, and its height is within two blocks
+of its estimate, the bridge says so instead of showing a percentage.
 
 In the sync line, the first number is the node's height (`blocks` from
 `getblockchaininfo`), the second is the larger of that and the node's estimate
@@ -152,7 +157,7 @@ only, go to standard error) and exits with:
 | Exit | Line |
 |---|---|
 | 0 | `Node OK, template OK, ready to mine` |
-| 3 | `Node is still syncing: height X / Y (Z%). Wait, then run --check-template again.` |
+| 3 | `Node is still syncing: height X / Y (Z%). Wait, then run --check-template again.` or, once synced but before the mempool starts, `Node synced, waiting for the mempool to start (height X). Wait, then run --check-template again.` |
 | 4 | `Can't reach zecnerod at <url>: <reason>. Start it, with listen_addr = "127.0.0.1:18732" under [rpc] in zecnerod.toml.` |
 | 1 | Anything else: one line with the reason and what to do, such as the missing miner address above, refused credentials, a config file that does not parse, or a network mismatch. |
 | 2 | A command line the bridge does not understand. |

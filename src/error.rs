@@ -40,11 +40,13 @@ pub enum BridgeError {
         node: Network,
     },
 
-    /// The node is still syncing, so it has no template to check.
-    #[error("Node is still syncing: {progress}. Wait, then run --check-template again.")]
+    /// The node is still syncing, or synced with its mempool not started yet,
+    /// so it has no template to check.
+    #[error("{status}. Wait, then run --check-template again.")]
     Syncing {
-        /// `height X / Y (Z%)`.
-        progress: String,
+        /// `Node is still syncing: height X / Y (Z%)`, or `Node synced,
+        /// waiting for the mempool to start (height X)`.
+        status: String,
     },
 
     /// The stratum listener could not be bound.
