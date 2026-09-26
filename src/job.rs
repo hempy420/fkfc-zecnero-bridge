@@ -217,13 +217,18 @@ impl JobStore {
 /// The target a share must meet, from the network target and an optional
 /// stratum difficulty.
 ///
-/// An easier share target lets a miner show progress on a chain whose real
-/// difficulty is high. It never lets a block through that the network target
-/// would not: [`JobStore::accept`] checks both.
+/// A difficulty `D` is the stratum convention: the target is `2^256 / D`, so a
+/// share takes `D` hashes on average, and a miner reads the difficulty back
+/// from the job's 64-bit target as `2^64 / target`. The share target is the
+/// easier (larger) of that and the network target: an easier share target lets
+/// a miner show progress on a chain whose real difficulty is high, and a share
+/// difficulty harder than the network's must not make a block harder to find.
+/// Either way it never lets a block through that the network target would
+/// not: [`JobStore::accept`] checks both.
 pub fn share_target(network_target: U256, difficulty: Option<u64>) -> U256 {
     match difficulty {
         Some(difficulty) if difficulty > 0 => {
-            std::cmp::min(network_target, U256::MAX / U256::from(difficulty))
+            std::cmp::max(network_target, U256::MAX / U256::from(difficulty))
         }
         _ => network_target,
     }

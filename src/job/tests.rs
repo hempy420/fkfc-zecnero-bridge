@@ -182,18 +182,31 @@ fn job_identifiers_are_not_reused() {
 }
 
 #[test]
-fn an_easier_share_difficulty_never_raises_the_target() {
+fn a_share_difficulty_makes_shares_easier_and_never_harder_than_a_block() {
     let network = U256::one() << 236usize;
 
     assert_eq!(share_target(network, None), network);
     assert_eq!(share_target(network, Some(0)), network);
 
-    // A difficulty low enough to be easier than the network target.
+    // Easier than the network's: the share target is 2^256 / D, above the
+    // network target, so shares arrive before blocks do.
     let easy = share_target(network, Some(1_000));
-    assert!(easy <= network);
+    assert_eq!(easy, U256::MAX / U256::from(1_000u64));
+    assert!(easy > network);
 
-    // A difficulty so high that its target is below the network's stays below:
-    // the share target is never the easier of the two by accident.
-    let hard = share_target(network, Some(u64::MAX));
-    assert!(hard <= network);
+    // Harder than the network's: every block is still a share.
+    assert_eq!(share_target(network, Some(u64::MAX)), network);
+}
+
+#[test]
+fn the_job_target_carries_the_share_difficulty_a_miner_displays() {
+    // XMRig reads an 8-byte target as a little-endian u64 and shows the
+    // difficulty `0xffffffffffffffff / target`.
+    for difficulty in [1_000u64, 10_000, 30_000] {
+        let target = share_target(U256::one() << 236usize, Some(difficulty));
+        let job_target = u64::from_le_bytes(target::stratum_target(target).unwrap());
+
+        assert_eq!(job_target, u64::MAX / difficulty);
+        assert_eq!(u64::MAX / job_target, difficulty);
+    }
 }

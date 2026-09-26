@@ -58,7 +58,10 @@ keep_jobs = 32
 # How many miners may be connected at once.
 max_connections = 32
 
-# An easier target to issue jobs at, as a stratum difficulty. Unset means the
-# network target, which is what solo mining wants. Shares that meet only this
-# target are logged and never submitted.
-# share_difficulty = 1000
+# An easier target to issue jobs at, as a stratum difficulty. A share takes
+# about this many hashes, so one arrives about every share_difficulty /
+# hashrate seconds: 10000 is about 10 s at 1 kH/s. The miner counts these
+# shares as accepted; only shares that also meet the network target are
+# submitted as blocks. Unset means the network target: every share is a block,
+# and a solo miner can show nothing accepted for a long time.
+# share_difficulty = 10000

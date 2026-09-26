@@ -96,6 +96,58 @@ async fn a_miner_logs_in_hashes_and_the_bridge_submits_the_block() {
 }
 
 #[tokio::test]
+async fn a_share_difficulty_gives_shares_that_are_accepted_and_not_submitted() {
+    // The fixture's network target is 2^236, which XMRig shows as difficulty
+    // 2^20. A share difficulty of 1000 is far easier.
+    let (node_addr, submitted) = mock_node().await;
+    let stratum_addr = bridge_with(node_addr, 3600, Some(1_000)).await;
+
+    let mut miner = Miner::connect(stratum_addr).await;
+    let job = miner.login().await;
+
+    // The job carries the share target, which XMRig reads back as the share
+    // difficulty: 0xffffffffffffffff / target.
+    let target = u64::from_le_bytes(
+        hex::decode(job["target"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(target, u64::MAX / 1_000);
+    assert_eq!(u64::MAX / target, 1_000);
+
+    // A hash whose top 64 bits are 2^50: under the share target (about 2^54)
+    // and over the network target (2^44). A share, not a block.
+    let mut share_only = [0u8; 32];
+    share_only[24..].copy_from_slice(&(1u64 << 50).to_le_bytes());
+    let job_id = job["job_id"].as_str().unwrap().to_string();
+
+    let reply = miner
+        .submit(&job_id, "05000000", &hex::encode(share_only))
+        .await;
+    assert_eq!(reply["result"]["status"], "OK");
+    assert!(reply["error"].is_null());
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        submitted.lock().unwrap().is_empty(),
+        "a share that is not a block must not reach the node",
+    );
+
+    // A hash under the network target is a block, and is submitted.
+    let reply = miner.submit(&job_id, "06000000", WINNING_RESULT).await;
+    assert_eq!(reply["result"]["status"], "OK");
+
+    let block = wait_for_a_block(&submitted).await;
+    assert_eq!(&block[216..224], "06000000");
+    assert_eq!(submitted.lock().unwrap().len(), 1);
+
+    // A hash over the share target is still refused.
+    let reply = miner.submit(&job_id, "07000000", LOSING_RESULT).await;
+    assert_eq!(reply["error"]["message"], "Low difficulty share");
+}
+
+#[tokio::test]
 async fn a_share_for_an_unknown_job_is_rejected() {
     let (node_addr, submitted) = mock_node().await;
     let stratum_addr = bridge(node_addr).await;
@@ -820,6 +872,15 @@ async fn bridge(node_addr: SocketAddr) -> SocketAddr {
 
 /// Starts the bridge with a poll interval of its own.
 async fn bridge_polling_every(node_addr: SocketAddr, poll_interval_secs: u64) -> SocketAddr {
+    bridge_with(node_addr, poll_interval_secs, None).await
+}
+
+/// Starts the bridge with a poll interval and a share difficulty.
+async fn bridge_with(
+    node_addr: SocketAddr,
+    poll_interval_secs: u64,
+    share_difficulty: Option<u64>,
+) -> SocketAddr {
     let listen_addr = free_port().await;
 
     let config = Config {
@@ -832,6 +893,7 @@ async fn bridge_polling_every(node_addr: SocketAddr, poll_interval_secs: u64) ->
         },
         stratum: StratumConfig {
             listen_addr,
+            share_difficulty,
             ..StratumConfig::default()
         },
     };

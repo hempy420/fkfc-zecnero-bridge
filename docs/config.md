@@ -109,7 +109,12 @@ A top-level `network = ...`, as in `zecnerod.toml`, is accepted and ignored:
 | `listen_addr` | socket address | `"127.0.0.1:3333"` | Where miners connect. `127.0.0.1` accepts miners on this machine only; `0.0.0.0:3333` accepts them from the network. |
 | `keep_jobs` | integer | `32` | How many recent jobs to keep, across every connection. A share for an older job is answered `Invalid job id`. |
 | `max_connections` | integer | `32` | How many miners may be connected at once. |
-| `share_difficulty` | integer | unset | An easier target to issue jobs at, as a stratum difficulty. Unset means the network target, which is what solo mining wants. Shares that meet only this target are logged and never submitted. |
+| `share_difficulty` | integer | unset | An easier target to issue jobs at, as a stratum difficulty `D`: the share target is `2^256 / D`, or the network target if that is easier. A share takes about `D` hashes, so one arrives about every `D / hashrate` seconds (10000 is about 10 s at 1 kH/s). The miner counts these shares as accepted; only shares that also meet the network target are submitted as blocks. Unset means the network target: every share is a block, and a solo miner can show nothing accepted for a long time. |
+
+The job's `target` field is the top 64 bits of the share target,
+little-endian, which XMRig shows as difficulty `0xffffffffffffffff / target`:
+the configured `share_difficulty`, or the network's when that is unset or
+easier.
 
 The block pays the `miner_address` under `[mining]` in `zecnerod.toml`. The
 miner's user name (`-u`) is ignored.
