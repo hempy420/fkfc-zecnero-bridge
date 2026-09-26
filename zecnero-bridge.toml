@@ -18,7 +18,7 @@ rpc_url = "http://127.0.0.1:18732"
 # default: ~/.cache/zebra/.cookie on Linux, ~/Library/Caches/zebra/.cookie on
 # macOS, %LOCALAPPDATA%\zebra\.cookie on Windows. If the file is missing the
 # bridge connects without credentials, for a node with enable_cookie_auth = false.
-# cookie_path = "/home/you/.cache/zebra/.cookie"
+# cookie_path = "/var/lib/zecnerod/.cookie"
 
 # A user name and password instead of the cookie. Both or neither.
 # rpc_user = "user"
