@@ -37,17 +37,20 @@ Solo mining means exactly that. A found block pays the full subsidy to the addre
 
 ## Running it
 
-Start a node first, with RPC reachable:
+Start a node first, with RPC on and a miner address set. `zecnerod generate --network testnet -o zecnerod.toml` writes a config with `listen_addr = "127.0.0.1:18732"` under `[rpc]`; uncomment `miner_address` under `[mining]` and put your address there:
 
 ```bash
-zecnerod start
+zecnerod -c zecnerod.toml
 ```
 
-Then the bridge, pointed at it:
+Then check the bridge can use the node, and start it:
 
 ```bash
-zecnero-bridge --node http://127.0.0.1:8732 --bind 0.0.0.0:3333 --address <your-zecnero-address>
+zecnero-bridge --check-template
+zecnero-bridge
 ```
+
+With no config file the bridge uses the defaults: the node at `http://127.0.0.1:18732`, the node's RPC cookie at its default location, and miners on `127.0.0.1:3333`. It takes the network from the node.
 
 Then point the miner at the bridge:
 
@@ -59,7 +62,11 @@ Then point the miner at the bridge:
 }
 ```
 
-The address that gets paid is the one given to the bridge. The `user` field in the miner config is a label and the bridge ignores it.
+The address that gets paid is the node's `miner_address`. The `user` field in the miner config is a label and the bridge ignores it.
+
+## Configuration
+
+`zecnero-bridge generate -o zecnero-bridge.toml` writes a complete config file, with every key, its default, and what it does. The full schema, the credential and network logic, and the messages the bridge prints are in [docs/config.md](docs/config.md).
 
 ## Regtest
 
