@@ -158,7 +158,7 @@ only, go to standard error) and exits with:
 |---|---|
 | 0 | `Node OK, template OK, ready to mine` |
 | 3 | `Node is still syncing: height X / Y (Z%). Wait, then run --check-template again.` or, once synced but before the mempool starts, `Node synced, waiting for the mempool to start (height X). Wait, then run --check-template again.` |
-| 4 | `Can't reach zecnerod at <url>: <reason>. Start it, with listen_addr = "127.0.0.1:18732" under [rpc] in zecnerod.toml.` |
+| 4 | `Can't reach zecnerod at <url>: <reason>. Start it, with listen_addr = "<host:port>" under [rpc] in zecnerod.toml.` (host:port from rpc_url; `127.0.0.1:18732` by default) |
 | 1 | Anything else: one line with the reason and what to do, such as the missing miner address above, refused credentials, a config file that does not parse, or a network mismatch. |
 | 2 | A command line the bridge does not understand. |
 

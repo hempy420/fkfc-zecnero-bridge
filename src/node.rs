@@ -84,9 +84,16 @@ pub const TESTNET_GENESIS_HASH: &str =
 /// is not synced to the tip (`zebra-rpc`, `NOT_SYNCED_ERROR_CODE`).
 const NOT_SYNCED_ERROR_CODE: i64 = -10;
 
-/// What to tell someone whose node has no RPC endpoint the bridge can reach.
-const START_THE_NODE: &str =
-    "Start it, with listen_addr = \"127.0.0.1:18732\" under [rpc] in zecnerod.toml.";
+/// The `[rpc] listen_addr` a node needs for the bridge to reach it at `url`: the URL's host and
+/// port, so the hint matches the `rpc_url` the bridge was given.
+fn listen_addr(url: &str) -> &str {
+    let without_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+
+    without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme)
+}
 
 /// A call to the node that did not return what it should have.
 ///
@@ -117,7 +124,11 @@ pub enum NodeError {
     HalfCredentials,
 
     /// The node could not be reached at all.
-    #[error("Can't reach zecnerod at {url}: {reason}. {START_THE_NODE}")]
+    #[error(
+        "Can't reach zecnerod at {url}: {reason}. Start it, with listen_addr = \"{}\" under \
+         [rpc] in zecnerod.toml.",
+        listen_addr(url)
+    )]
     Unreachable {
         /// The endpoint the bridge tried.
         url: String,

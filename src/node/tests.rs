@@ -213,6 +213,14 @@ fn every_node_error_a_new_user_can_hit_is_one_line_saying_what_to_do() {
         "Can't reach zecnerod at http://127.0.0.1:18732: Connection refused (os error 111). \
          Start it, with listen_addr = \"127.0.0.1:18732\" under [rpc] in zecnerod.toml.",
     );
+
+    // The hint names the address the bridge was pointed at.
+    assert!(NodeError::Unreachable {
+        url: "http://127.0.0.1:38742/".to_string(),
+        reason: "Connection refused (os error 111)".to_string(),
+    }
+    .to_string()
+    .ends_with("Start it, with listen_addr = \"127.0.0.1:38742\" under [rpc] in zecnerod.toml."));
 }
 
 #[test]

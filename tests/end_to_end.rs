@@ -609,9 +609,14 @@ async fn the_template_check_on_a_node_that_is_not_running_says_to_start_it() {
         "{message}"
     );
     assert!(
-        message.ends_with(
-            "Start it, with listen_addr = \"127.0.0.1:18732\" under [rpc] in zecnerod.toml."
-        ),
+        message.ends_with(&format!(
+            "Start it, with listen_addr = \"{}\" under [rpc] in zecnerod.toml.",
+            config
+                .node
+                .rpc_url
+                .trim_start_matches("http://")
+                .trim_end_matches('/'),
+        )),
         "{message}",
     );
     assert!(!message.contains('\n'));
