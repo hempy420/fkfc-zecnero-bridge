@@ -381,7 +381,10 @@ async fn build_work(
 /// A node that disagrees about either the seed height or the key is refused
 /// rather than followed. Mining under the wrong key produces a miner that runs
 /// and never lands a block, which no other part of the system would report.
-async fn seed_hash(
+///
+/// `seeds` caches keys by seed height across calls; a pool serving the same
+/// node keeps one for as long as it runs.
+pub async fn seed_hash(
     node: &NodeClient,
     template: &BlockTemplate,
     seeds: &mut HashMap<u32, [u8; 32]>,
