@@ -225,3 +225,31 @@ fn an_issued_job_has_a_zero_miner_nonce_and_the_session_s_extra_nonce() {
         session.extra_nonce_prefix
     );
 }
+
+#[tokio::test]
+async fn request_lines_are_read_one_at_a_time_up_to_the_limit() {
+    let input = format!("{{\"id\":1}}\r\n\n{}\nlast", "x".repeat(MAX_LINE));
+    let mut reader = tokio::io::BufReader::new(input.as_bytes());
+    let mut buffer = Vec::new();
+
+    let mut lines = vec![];
+    while let Some(line) = read_line_bounded(&mut reader, &mut buffer).await.unwrap() {
+        lines.push(line);
+    }
+
+    assert_eq!(lines, ["{\"id\":1}", "", &"x".repeat(MAX_LINE), "last"]);
+}
+
+#[tokio::test]
+async fn a_request_line_without_a_newline_cannot_grow_without_bound() {
+    let input = vec![b'x'; 10 * MAX_LINE];
+    let mut reader = tokio::io::BufReader::new(&input[..]);
+    let mut buffer = Vec::new();
+
+    let error = read_line_bounded(&mut reader, &mut buffer)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(buffer.len() <= MAX_LINE + 1);
+}

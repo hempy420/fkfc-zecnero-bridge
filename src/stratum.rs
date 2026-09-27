@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use rand::{rng, RngCore};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
@@ -23,6 +23,13 @@ pub mod messages;
 
 #[cfg(test)]
 mod tests;
+
+/// The longest request line a miner may send, in bytes, without its newline.
+///
+/// XMRig's longest request, a `login` with a long worker name, is well under
+/// this. The limit keeps a connection that never sends a newline from growing
+/// the bridge's memory without bound.
+pub const MAX_LINE: usize = 4096;
 
 /// Everything a connection needs to serve a miner.
 #[derive(Debug)]
@@ -173,13 +180,14 @@ async fn session(stream: TcpStream, server: &Server) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
 
     let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
+    let mut reader = BufReader::new(reader);
+    let mut buffer = Vec::with_capacity(512);
     let mut work = server.work.clone();
     let mut session = Session::new();
 
     loop {
         tokio::select! {
-            line = lines.next_line() => {
+            line = read_line_bounded(&mut reader, &mut buffer) => {
                 let Some(line) = line? else {
                     return Ok(());
                 };
@@ -230,6 +238,38 @@ async fn session(stream: TcpStream, server: &Server) -> std::io::Result<()> {
             }
         }
     }
+}
+
+/// Reads one request line of at most [`MAX_LINE`] bytes, or `None` at the end
+/// of the stream.
+///
+/// A longer line is an [`InvalidData`](std::io::ErrorKind::InvalidData) error,
+/// which ends the connection. The partial line is kept in `buffer` between
+/// calls, so a call cancelled by `select!` loses nothing.
+pub async fn read_line_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
+    let limit = (MAX_LINE + 1).saturating_sub(buffer.len()) as u64;
+    let read = (&mut *reader).take(limit).read_until(b'\n', buffer).await?;
+
+    if buffer.len() > MAX_LINE && buffer.last() != Some(&b'\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "request line too long",
+        ));
+    }
+
+    if read == 0 && buffer.is_empty() {
+        return Ok(None);
+    }
+
+    let line = String::from_utf8_lossy(buffer)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    buffer.clear();
+
+    Ok(Some(line))
 }
 
 /// Answers one request, or returns `None` for a notification.
@@ -448,7 +488,7 @@ fn error_reply(id: Value, message: &str) -> String {
 }
 
 /// Decodes hex into a fixed-size array, or `None` if it is the wrong length.
-fn decode_array<const N: usize>(hex: &str) -> Option<[u8; N]> {
+pub fn decode_array<const N: usize>(hex: &str) -> Option<[u8; N]> {
     let mut bytes = [0u8; N];
 
     if hex.len() != N * 2 {
