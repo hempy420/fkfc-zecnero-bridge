@@ -92,7 +92,7 @@ cd zecnero-bridge
 cargo build --release
 ```
 
-The binary is `target/release/zecnero-bridge`. Prebuilt Linux archives are on downloads.zecnero.org, and the installer in [zecnero-infra](https://gitlab.com/zecnero/zecnero-infra) fetches and verifies them.
+The binary is `target/release/zecnero-bridge`. Prebuilt Linux archives are on downloads.zecnero.org, and the one-command installer on [zecnero.org/mine](https://zecnero.org/mine) fetches and verifies them.
 
 ## Tests
 
@@ -118,7 +118,6 @@ Fuzz targets for stratum requests, request lines, templates and targets live in 
 | [randomx-zecnero](https://gitlab.com/zecnero/randomx-zecnero) | RandomX with the Zecnero salt |
 | [randomx-vectors](https://gitlab.com/zecnero/randomx-vectors) | test vectors and their generator |
 | [zecnero-seeder](https://gitlab.com/zecnero/zecnero-seeder) | the DNS seeder |
-| [zecnero-infra](https://gitlab.com/zecnero/zecnero-infra) | installer, systemd units, operator docs |
 | [zecnero-site](https://gitlab.com/zecnero/zecnero-site) | the website |
 
 Website: [zecnero.org](https://zecnero.org).
