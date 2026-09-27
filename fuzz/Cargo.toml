@@ -1,0 +1,49 @@
+[package]
+name = "zecnero-bridge-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "rt"] }
+zecnero-bridge = { path = ".." }
+
+# Kept out of the parent crate's workspace.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "stratum_request"
+path = "fuzz_targets/stratum_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "request_line"
+path = "fuzz_targets/request_line.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "block_template"
+path = "fuzz_targets/block_template.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "share"
+path = "fuzz_targets/share.rs"
+test = false
+doc = false
+bench = false

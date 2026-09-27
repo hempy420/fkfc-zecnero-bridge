@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"job","params":{"job_id":"1","blob":"00","target":"ffff","seed_hash":"00","height":1,"algo":"rx/zecnero"}}

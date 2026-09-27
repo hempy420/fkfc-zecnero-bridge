@@ -1,0 +1,1 @@
+{"id":2,"jsonrpc":"2.0","method":"submit","params":{"id":"1a2b3c4d","job_id":"7","nonce":"deadbeef","result":"00000000000000000000000000000000000000000000000000000000000000ff","algo":"rx/zecnero"}}

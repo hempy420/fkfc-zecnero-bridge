@@ -1,0 +1,1 @@
+{"id":1,"jsonrpc":"2.0","method":"login","params":{"login":"N1abc.rig1","pass":"x","agent":"XMRig/6.26.0","rigid":"desk","algo":["rx/zecnero"]}}
