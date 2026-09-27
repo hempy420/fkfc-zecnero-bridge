@@ -4,17 +4,17 @@
 
 [![role](https://img.shields.io/badge/role-solo%20mining%20bridge-3B82F6?style=flat-square)](#what-it-is)
 [![protocol](https://img.shields.io/badge/protocol-stratum-8250DF?style=flat-square)](#how-it-works)
-[![status](https://img.shields.io/badge/status-pre--testnet-E8590C?style=flat-square)](#status)
+[![status](https://img.shields.io/badge/status-testnet-2F9E44?style=flat-square)](#status)
 [![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-3A4149?style=flat-square)](#license)
 
-[![spec](https://img.shields.io/badge/protocol%20specification-PDF-8250DF?style=flat-square)](https://preview.zecnero.org/zecnero-protocol.pdf)
-[![website](https://img.shields.io/badge/zecnero.org-preview-15181D?style=flat-square)](https://preview.zecnero.org)
+[![spec](https://img.shields.io/badge/protocol%20specification-PDF-8250DF?style=flat-square)](https://zecnero.org/zecnero-protocol.pdf)
+[![website](https://img.shields.io/badge/zecnero.org-website-15181D?style=flat-square)](https://zecnero.org)
 [![discord](https://img.shields.io/badge/Discord-join-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/jphuzAXgd8)
 
 </div>
 
-> [!WARNING]
-> **Pre-testnet software.** No Zecnero network exists yet. This bridge works against a local Regtest node for development. Nothing here is ready for real mining.
+> [!NOTE]
+> **Testnet software.** Testnet v1 has been live since 2026-09-24. Testnet coins have no value. Mainnet is planned for Q4 2026 and does not exist yet.
 
 ---
 
@@ -70,7 +70,7 @@ The address that gets paid is the node's `miner_address`. The `user` field in th
 
 ## Regtest
 
-Regtest is the only place this currently runs end to end. The node needs to be started on Regtest and the bridge handles the rest without special configuration.
+Regtest is the place to develop against. The node needs to be started on Regtest and the bridge handles the rest without special configuration.
 
 Worth knowing: Regtest difficulty is trivial, so blocks arrive as fast as the miner can submit them. That is useful for checking the plumbing and tells you nothing about real hashrate.
 
@@ -81,7 +81,32 @@ Worth knowing: Regtest difficulty is trivial, so blocks arrive as fast as the mi
 | Template polling and stratum jobs | Working on Regtest |
 | Share validation and block submission | Working on Regtest |
 | Multiple concurrent miners | Supported |
-| Mainnet and Testnet | Blocked until genesis is published |
+| Testnet | Live since 2026-09-24, shipped by the miner installer |
+| Mainnet | Not launched, planned for Q4 2026 |
+
+## Building
+
+```bash
+git clone https://gitlab.com/zecnero/zecnero-bridge.git
+cd zecnero-bridge
+cargo build --release
+```
+
+The binary is `target/release/zecnero-bridge`. Prebuilt Linux archives are on downloads.zecnero.org, and the installer in [zecnero-infra](https://gitlab.com/zecnero/zecnero-infra) fetches and verifies them.
+
+## Tests
+
+```bash
+cargo test
+```
+
+The Regtest test runs a real node, so it is ignored by default:
+
+```bash
+ZECNEROD=/path/to/zecnerod cargo test --test regtest -- --ignored
+```
+
+Fuzz targets for stratum requests, request lines, templates and targets live in `fuzz/` and run with `cargo fuzz`.
 
 ## Repositories
 
@@ -92,9 +117,14 @@ Worth knowing: Regtest difficulty is trivial, so blocks arrive as fast as the mi
 | **zecnero-bridge** | this bridge |
 | [randomx-zecnero](https://gitlab.com/zecnero/randomx-zecnero) | RandomX with the Zecnero salt |
 | [randomx-vectors](https://gitlab.com/zecnero/randomx-vectors) | test vectors and their generator |
+| [zecnero-seeder](https://gitlab.com/zecnero/zecnero-seeder) | the DNS seeder |
+| [zecnero-infra](https://gitlab.com/zecnero/zecnero-infra) | installer, systemd units, operator docs |
+| [zecnero-site](https://gitlab.com/zecnero/zecnero-site) | the website |
+
+Website: [zecnero.org](https://zecnero.org).
 
 ## License
 
-Licensed under either the Apache License 2.0 or the MIT license, at your option, matching zecnerod. See `LICENSE-APACHE` and `LICENSE-MIT`.
+Licensed under either the Apache License 2.0 or the MIT license, at your option, matching zecnerod. This is the `license` field in `Cargo.toml`.
 
 Report security issues privately to **zecnero@proton.me** before posting anywhere public.
