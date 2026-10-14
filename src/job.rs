@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use self::header::{HeaderPrefix, MINER_NONCE_LEN};
+use self::header::{HeaderPrefix, MINER_NONCE_LEN, POW_INPUT_LEN};
 use self::u256::U256;
 use crate::node::template::BlockTemplate;
 
@@ -58,6 +58,11 @@ pub struct BlockSubmission {
     /// The height of the block.
     pub height: u32,
 
+    /// The generation of the work the block was cut from
+    /// ([`Work::generation`]), so that the node is given at most one block per
+    /// template.
+    pub generation: u64,
+
     /// The block identifier of specification section 5.6, for logging.
     pub block_hash: [u8; 32],
 
@@ -96,6 +101,10 @@ pub enum ShareError {
     /// The hash does not meet the job's target.
     #[error("Low difficulty share")]
     LowDifficulty,
+
+    /// The RandomX hash the bridge recomputed is not the one the miner sent.
+    #[error("Invalid share")]
+    InvalidShare,
 }
 
 /// The jobs the bridge has issued recently, across every connection.
@@ -170,16 +179,22 @@ impl JobStore {
         self.stale_before = generation;
     }
 
-    /// Checks a share and, if it is a block, assembles it.
+    /// Checks a share against its job before any hashing, and records its
+    /// nonce.
     ///
-    /// The result is owned, so the caller can release the store's lock before
-    /// submitting to the node.
-    pub fn accept(
+    /// `result` is the RandomX hash the miner says meets the target. It is
+    /// not taken on the miner's word: this passes only what costs nothing to
+    /// check, and [`Claim::judge`] compares it with the hash the bridge
+    /// recomputes.
+    ///
+    /// The claim is owned, so the caller can release the store's lock before
+    /// hashing.
+    pub fn claim(
         &mut self,
         job_id: &str,
         nonce: [u8; MINER_NONCE_LEN],
         result: [u8; 32],
-    ) -> Result<Share, ShareError> {
+    ) -> Result<Claim, ShareError> {
         let stale_before = self.stale_before;
 
         let job = self
@@ -196,20 +211,62 @@ impl JobStore {
             return Err(ShareError::DuplicateShare);
         }
 
+        // The miner's own hash first: a share that does not even claim the
+        // target costs no hash.
         if !target::hash_meets_target(&result, job.work.share_target) {
             return Err(ShareError::LowDifficulty);
         }
 
-        if !target::hash_meets_target(&result, job.work.network_target) {
+        Ok(Claim {
+            work: job.work.clone(),
+            pow_input: job.prefix.with_miner_nonce(nonce),
+            result,
+        })
+    }
+}
+
+/// A share that passed every check that needs no hashing, waiting for its
+/// proof of work.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Claim {
+    /// The work the share's job was cut from.
+    pub work: Arc<Work>,
+
+    /// The proof-of-work input the miner hashed: its job's prefix with the
+    /// share's nonce.
+    pub pow_input: [u8; POW_INPUT_LEN],
+
+    /// The RandomX hash the miner says meets the target.
+    result: [u8; 32],
+}
+
+impl Claim {
+    /// Judges the share by the RandomX hash the bridge recomputed for it
+    /// (`computed`) and, if it is a block, assembles it.
+    ///
+    /// The miner's `result` must be that hash. Both targets are then compared
+    /// with the recomputed hash.
+    pub fn judge(self, computed: &[u8; 32]) -> Result<Share, ShareError> {
+        if *computed != self.result {
+            return Err(ShareError::InvalidShare);
+        }
+
+        if !target::hash_meets_target(computed, self.work.share_target) {
+            return Err(ShareError::LowDifficulty);
+        }
+
+        if !target::hash_meets_target(computed, self.work.network_target) {
             return Ok(Share::ShareOnly);
         }
 
-        let pow_input = job.prefix.with_miner_nonce(nonce);
-
         Ok(Share::Block(Box::new(BlockSubmission {
-            height: job.work.template.height,
-            block_hash: header::block_hash(&pow_input),
-            hex: hex::encode(header::serialize_block(&pow_input, &job.work.template)),
+            height: self.work.template.height,
+            generation: self.work.generation,
+            block_hash: header::block_hash(&self.pow_input),
+            hex: hex::encode(header::serialize_block(
+                &self.pow_input,
+                &self.work.template,
+            )),
         })))
     }
 }
@@ -224,7 +281,7 @@ impl JobStore {
 /// a miner show progress on a chain whose real difficulty is high, and a share
 /// difficulty harder than the network's must not make a block harder to find.
 /// Either way it never lets a block through that the network target would
-/// not: [`JobStore::accept`] checks both.
+/// not: [`Claim::judge`] checks both.
 pub fn share_target(network_target: U256, difficulty: Option<u64>) -> U256 {
     match difficulty {
         Some(difficulty) if difficulty > 0 => {

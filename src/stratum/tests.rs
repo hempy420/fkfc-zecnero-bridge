@@ -147,6 +147,7 @@ fn share_rejection_messages_are_the_contract_s() {
         ShareError::LowDifficulty.to_string(),
         "Low difficulty share"
     );
+    assert_eq!(ShareError::InvalidShare.to_string(), "Invalid share");
 }
 
 #[test]

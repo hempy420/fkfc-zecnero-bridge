@@ -30,15 +30,15 @@ use tokio::net::TcpStream;
 use zecnero_bridge::config::{Config, MiningConfig, Network, NodeConfig, StratumConfig};
 use zecnero_bridge::error::BridgeError;
 use zecnero_bridge::node::NodeClient;
+use zecnero_bridge::pow::{build_cache, build_vm, hash};
 
 /// A Regtest address (Regtest shares the Testnet's encodings). Its key was
 /// discarded: Regtest coins are worth nothing.
 const MINER_ADDRESS: &str = "nmC73WvtQTnZrZZRp7yVAVutVprDNEGVPpy";
 
-/// A hash that meets any target, which the bridge takes on the miner's word.
-const CLAIMED_RESULT: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-
-/// How many nonces to try before giving up. Each is a coin flip.
+/// How many nonces to try before giving up. Each is a coin flip: the test
+/// sends the real RandomX hash, which the bridge recomputes, and about every
+/// other one meets Regtest's target.
 const MAX_ATTEMPTS: u32 = 50;
 
 /// A `zecnerod` child process, killed when dropped.
@@ -237,8 +237,8 @@ async fn the_bridge_detects_regtest_checks_a_template_and_mines_a_block() {
     );
     assert!(output.status.success());
 
-    // Mine: the bridge serves work, and a share with a claimed winning hash
-    // becomes a block the node checks for real.
+    // Mine: the bridge serves work, recomputes the hash of every share, and a
+    // share that meets the target becomes a block the node checks again.
     let start_height = client.blockchain_info().await.unwrap().blocks;
     let stratum_addr = config.stratum.listen_addr;
     tokio::spawn(zecnero_bridge::run(config));
@@ -246,10 +246,17 @@ async fn the_bridge_detects_regtest_checks_a_template_and_mines_a_block() {
     let mut miner = Miner::connect(stratum_addr).await;
     let (session, job) = miner.login().await;
     let job_id = job["job_id"].as_str().unwrap().to_string();
+    let mut input = hex::decode(job["blob"].as_str().unwrap()).unwrap();
+    let vm =
+        build_vm(build_cache(&hex::decode(job["seed_hash"].as_str().unwrap()).unwrap()).unwrap())
+            .unwrap();
 
     let mut mined = false;
 
     for nonce in 1..=MAX_ATTEMPTS {
+        input[108..112].copy_from_slice(&nonce.to_le_bytes());
+        let result = hash(&vm, &input).unwrap();
+
         let reply = miner
             .call(
                 "submit",
@@ -257,7 +264,7 @@ async fn the_bridge_detects_regtest_checks_a_template_and_mines_a_block() {
                     "id": session,
                     "job_id": job_id,
                     "nonce": hex::encode(nonce.to_le_bytes()),
-                    "result": CLAIMED_RESULT,
+                    "result": hex::encode(result),
                     "algo": "rx/zecnero",
                 }),
             )

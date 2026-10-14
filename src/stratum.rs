@@ -11,8 +11,9 @@ use tokio::sync::watch;
 
 use crate::config::StratumConfig;
 use crate::job::header::{AssemblyError, HeaderPrefix, EXTRA_NONCE_LEN, MINER_NONCE_LEN};
-use crate::job::{target, JobStore, Share, Work};
+use crate::job::{target, JobStore, Share, ShareError, Work};
 use crate::node::{NodeClient, SubmitOutcome};
+use crate::pow::Verifier;
 
 use self::messages::{
     JobParams, KeepalivedParams, LoginParams, LoginResult, Notification, Request, Response,
@@ -46,8 +47,15 @@ pub struct Server {
     /// How to serve miners.
     pub config: StratumConfig,
 
+    /// Recomputes the proof of work of every share.
+    pub verifier: Verifier,
+
     /// How many miners are connected.
     connections: AtomicUsize,
+
+    /// The generation of the last work a block went to the node for. Held
+    /// while a block is submitted, so blocks go to the node one at a time.
+    submitted: tokio::sync::Mutex<Option<u64>>,
 }
 
 impl Server {
@@ -57,13 +65,16 @@ impl Server {
         work: watch::Receiver<Option<Arc<Work>>>,
         node: Arc<NodeClient>,
         config: StratumConfig,
+        verifier: Verifier,
     ) -> Self {
         Self {
             store,
             work,
             node,
             config,
+            verifier,
             connections: AtomicUsize::new(0),
+            submitted: tokio::sync::Mutex::new(None),
         }
     }
 }
@@ -116,6 +127,9 @@ struct Session {
 
     /// Whether the miner has logged in.
     logged_in: bool,
+
+    /// Whether to close the connection once the current reply is written.
+    closing: bool,
 }
 
 impl Session {
@@ -130,6 +144,7 @@ impl Session {
             jobs_issued: 0,
             label: String::new(),
             logged_in: false,
+            closing: false,
         }
     }
 
@@ -200,6 +215,10 @@ async fn session(stream: TcpStream, server: &Server) -> std::io::Result<()> {
 
                 if let Some(reply) = reply {
                     write_line(&mut writer, &reply).await?;
+                }
+
+                if session.closing {
+                    return Ok(());
                 }
             }
 
@@ -365,7 +384,11 @@ fn login(
 }
 
 /// Answers a `submit`, submitting the block if the share is one.
-async fn submit(request: Request, id: Value, session: &Session, server: &Server) -> String {
+///
+/// A share whose proof of work is not the one the miner sent closes the
+/// connection, so that shares which cost the miner nothing cannot keep the
+/// hashing thread busy.
+async fn submit(request: Request, id: Value, session: &mut Session, server: &Server) -> String {
     let params: SubmitParams = match serde_json::from_value(request.params) {
         Ok(params) => params,
         Err(_) => return error_reply(id, "Malformed share"),
@@ -389,28 +412,38 @@ async fn submit(request: Request, id: Value, session: &Session, server: &Server)
         return error_reply(id, "Malformed share");
     };
 
-    // The lock is released before the node is called, so one slow submission
-    // cannot hold up every other connection's shares.
-    let share = {
-        let mut store = server
-            .store
-            .lock()
-            .expect("job store lock is never poisoned");
+    // The lock is released before hashing and before the node is called, so
+    // one slow share cannot hold up every other connection's.
+    let claim = server
+        .store
+        .lock()
+        .expect("job store lock is never poisoned")
+        .claim(&params.job_id, nonce, result);
 
-        store.accept(&params.job_id, nonce, result)
+    let claim = match claim {
+        Ok(claim) => claim,
+        Err(error) => return rejected(id, session, &params.job_id, error),
     };
 
-    let share = match share {
+    let computed = match server
+        .verifier
+        .check(claim.work.seed_hash, claim.pow_input)
+        .await
+    {
+        Ok(computed) => computed,
+        Err(error) => {
+            tracing::error!(%error, "could not recompute the proof of work of a share");
+
+            return error_reply(id, "Server error");
+        }
+    };
+
+    let share = match claim.judge(&computed) {
         Ok(share) => share,
         Err(error) => {
-            tracing::info!(
-                miner = %session.label,
-                job_id = %params.job_id,
-                %error,
-                "rejected a share",
-            );
+            session.closing = error == ShareError::InvalidShare;
 
-            return error_reply(id, &error.to_string());
+            return rejected(id, session, &params.job_id, error);
         }
     };
 
@@ -420,6 +453,24 @@ async fn submit(request: Request, id: Value, session: &Session, server: &Server)
         return ok_reply(id, "OK");
     };
 
+    // One block per template, one at a time: a second winning share on a
+    // template is a competing block at the same height, which the node would
+    // not take over the first. On a chain whose target is easy, such as
+    // Regtest, that keeps a miner from turning every nonce into a
+    // `submitblock`.
+    let mut submitted = server.submitted.lock().await;
+
+    if submitted.is_some_and(|generation| generation >= block.generation) {
+        tracing::info!(
+            miner = %session.label,
+            height = block.height,
+            block = %block.block_hash_display(),
+            "a block from this template already went to the node, not submitting another",
+        );
+
+        return ok_reply(id, "OK");
+    }
+
     tracing::info!(
         miner = %session.label,
         height = block.height,
@@ -427,7 +478,15 @@ async fn submit(request: Request, id: Value, session: &Session, server: &Server)
         "share meets the network target, submitting the block",
     );
 
-    match server.node.submit_block(&block.hex).await {
+    let outcome = server.node.submit_block(&block.hex).await;
+
+    // A block the node could not be asked about is not counted, so the next
+    // winning share on the template is tried.
+    if outcome.is_ok() {
+        *submitted = Some(block.generation);
+    }
+
+    match outcome {
         Ok(SubmitOutcome::Accepted) => tracing::info!(
             height = block.height,
             block = %block.block_hash_display(),
@@ -456,6 +515,19 @@ async fn submit(request: Request, id: Value, session: &Session, server: &Server)
     // block: solo mining keeps no share accounting, and a rejection is the
     // operator's to read in this log.
     ok_reply(id, "OK")
+}
+
+/// Logs a rejected share and answers it with the message the miner shows its
+/// operator.
+fn rejected(id: Value, session: &Session, job_id: &str, error: ShareError) -> String {
+    tracing::info!(
+        miner = %session.label,
+        %job_id,
+        %error,
+        "rejected a share",
+    );
+
+    error_reply(id, &error.to_string())
 }
 
 /// Answers a `keepalived`.

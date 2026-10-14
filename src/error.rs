@@ -7,6 +7,7 @@ use thiserror::Error;
 use crate::config::{ConfigError, Network};
 use crate::job::header::AssemblyError;
 use crate::node::NodeError;
+use crate::pow::VerifyError;
 
 /// Something that stops the bridge, rather than one call or one share.
 ///
@@ -106,6 +107,10 @@ pub enum BridgeError {
     /// would serve the same template until it was restarted.
     #[error("the template task stopped, so there is no new work to serve. Restart the bridge")]
     TemplateTaskStopped,
+
+    /// The RandomX library cannot recompute a share's proof of work.
+    #[error(transparent)]
+    Verify(#[from] VerifyError),
 
     /// Some other I/O failure, such as the interrupt handler failing to install.
     #[error("{0}")]

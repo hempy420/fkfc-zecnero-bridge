@@ -18,6 +18,17 @@ fn losing_hash() -> [u8; 32] {
     hash
 }
 
+/// Claims a share and judges it as if the hash the bridge recomputed were the
+/// one the miner sent.
+fn accept(
+    store: &mut JobStore,
+    job_id: &str,
+    nonce: [u8; MINER_NONCE_LEN],
+    result: [u8; 32],
+) -> Result<Share, ShareError> {
+    store.claim(job_id, nonce, result)?.judge(&result)
+}
+
 /// Work over the template fixture, at the given generation.
 fn work(generation: u64) -> Arc<Work> {
     let template = template();
@@ -43,7 +54,7 @@ fn a_winning_share_becomes_a_block() {
     let work = work(1);
     let job_id = store.insert(work.clone(), prefix(&work, 0xaa));
 
-    let Ok(Share::Block(block)) = store.accept(&job_id, [1, 0, 0, 0], WINNING_HASH) else {
+    let Ok(Share::Block(block)) = accept(&mut store, &job_id, [1, 0, 0, 0], WINNING_HASH) else {
         panic!("a zero hash meets every target");
     };
 
@@ -80,7 +91,7 @@ fn a_share_below_the_network_target_but_above_the_share_target_is_not_submitted(
     assert!(!target::hash_meets_target(&hash, work.network_target));
 
     assert_eq!(
-        store.accept(&job_id, [2, 0, 0, 0], hash),
+        accept(&mut store, &job_id, [2, 0, 0, 0], hash),
         Ok(Share::ShareOnly)
     );
 }
@@ -92,7 +103,7 @@ fn a_share_above_the_job_target_is_rejected() {
     let job_id = store.insert(work.clone(), prefix(&work, 0xcc));
 
     assert_eq!(
-        store.accept(&job_id, [3, 0, 0, 0], losing_hash()),
+        accept(&mut store, &job_id, [3, 0, 0, 0], losing_hash()),
         Err(ShareError::LowDifficulty)
     );
 }
@@ -104,7 +115,7 @@ fn a_share_for_a_job_the_bridge_never_issued_is_rejected() {
     store.insert(work.clone(), prefix(&work, 0xdd));
 
     assert_eq!(
-        store.accept("not a job", [0, 0, 0, 0], WINNING_HASH),
+        accept(&mut store, "not a job", [0, 0, 0, 0], WINNING_HASH),
         Err(ShareError::UnknownJob)
     );
 }
@@ -115,18 +126,18 @@ fn the_same_nonce_is_only_accepted_once_for_a_job() {
     let work = work(1);
     let job_id = store.insert(work.clone(), prefix(&work, 0xee));
 
-    assert!(store.accept(&job_id, [4, 0, 0, 0], WINNING_HASH).is_ok());
+    assert!(accept(&mut store, &job_id, [4, 0, 0, 0], WINNING_HASH).is_ok());
     assert_eq!(
-        store.accept(&job_id, [4, 0, 0, 0], WINNING_HASH),
+        accept(&mut store, &job_id, [4, 0, 0, 0], WINNING_HASH),
         Err(ShareError::DuplicateShare)
     );
 
     // A different nonce for the same job is still fine, and the same nonce for
     // a different job is a different search.
-    assert!(store.accept(&job_id, [5, 0, 0, 0], WINNING_HASH).is_ok());
+    assert!(accept(&mut store, &job_id, [5, 0, 0, 0], WINNING_HASH).is_ok());
 
     let other = store.insert(work.clone(), prefix(&work, 0xef));
-    assert!(store.accept(&other, [4, 0, 0, 0], WINNING_HASH).is_ok());
+    assert!(accept(&mut store, &other, [4, 0, 0, 0], WINNING_HASH).is_ok());
 }
 
 #[test]
@@ -144,10 +155,10 @@ fn work_for_a_superseded_tip_is_refused() {
     // The old job is still known, so the miner is told its work was late
     // rather than that the job never existed.
     assert_eq!(
-        store.accept(&old_job, [0, 0, 0, 0], WINNING_HASH),
+        accept(&mut store, &old_job, [0, 0, 0, 0], WINNING_HASH),
         Err(ShareError::StaleJob)
     );
-    assert!(store.accept(&new_job, [0, 0, 0, 0], WINNING_HASH).is_ok());
+    assert!(accept(&mut store, &new_job, [0, 0, 0, 0], WINNING_HASH).is_ok());
 }
 
 #[test]
@@ -160,11 +171,11 @@ fn only_the_most_recent_jobs_are_kept() {
     let third = store.insert(work.clone(), prefix(&work, 0x03));
 
     assert_eq!(
-        store.accept(&first, [0, 0, 0, 0], WINNING_HASH),
+        accept(&mut store, &first, [0, 0, 0, 0], WINNING_HASH),
         Err(ShareError::UnknownJob)
     );
-    assert!(store.accept(&second, [0, 0, 0, 0], WINNING_HASH).is_ok());
-    assert!(store.accept(&third, [0, 0, 0, 0], WINNING_HASH).is_ok());
+    assert!(accept(&mut store, &second, [0, 0, 0, 0], WINNING_HASH).is_ok());
+    assert!(accept(&mut store, &third, [0, 0, 0, 0], WINNING_HASH).is_ok());
 }
 
 #[test]
@@ -209,4 +220,51 @@ fn the_job_target_carries_the_share_difficulty_a_miner_displays() {
         assert_eq!(job_target, u64::MAX / difficulty);
         assert_eq!(u64::MAX / job_target, difficulty);
     }
+}
+
+#[test]
+fn a_share_whose_hash_is_not_the_recomputed_one_is_invalid() {
+    let mut store = JobStore::new(8);
+    let work = work(1);
+    let job_id = store.insert(work.clone(), prefix(&work, 0x01));
+
+    // A zero hash passes every check that needs no hashing, and is then
+    // compared with what the bridge recomputed for that nonce.
+    let claim = store.claim(&job_id, [1, 0, 0, 0], WINNING_HASH).unwrap();
+    assert_eq!(&claim.pow_input[108..112], [1, 0, 0, 0]);
+
+    assert_eq!(claim.judge(&losing_hash()), Err(ShareError::InvalidShare));
+    assert_eq!(ShareError::InvalidShare.to_string(), "Invalid share");
+
+    // The nonce was used up: sending the same claim again is a duplicate.
+    assert_eq!(
+        store
+            .claim(&job_id, [1, 0, 0, 0], WINNING_HASH)
+            .unwrap_err(),
+        ShareError::DuplicateShare
+    );
+}
+
+#[test]
+fn the_recomputed_hash_decides_both_targets() {
+    let mut store = JobStore::new(8);
+    let mut work = (*work(1)).clone();
+    work.share_target = work.network_target << 4usize;
+    let work = Arc::new(work);
+    let job_id = store.insert(work.clone(), prefix(&work, 0x02));
+
+    // A hash between the two targets, sent and recomputed alike: a share.
+    let mut between = [0u8; 32];
+    between[29] = 0x40;
+    let claim = store.claim(&job_id, [2, 0, 0, 0], between).unwrap();
+    assert_eq!(claim.judge(&between), Ok(Share::ShareOnly));
+
+    // The same, under the network target: a block from this work's
+    // generation.
+    let claim = store.claim(&job_id, [3, 0, 0, 0], WINNING_HASH).unwrap();
+    let Ok(Share::Block(block)) = claim.judge(&WINNING_HASH) else {
+        panic!("a recomputed zero hash meets every target");
+    };
+    assert_eq!(block.generation, 1);
+    assert_eq!(&hex::decode(&block.hex).unwrap()[108..112], [3, 0, 0, 0]);
 }

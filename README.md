@@ -31,7 +31,7 @@ zecnerod  --(getblocktemplate over RPC)-->  zecnero-bridge  --(stratum jobs)--> 
           <--(submitblock)------------------                <--(shares)---------
 ```
 
-The bridge polls the node for templates, hands out stratum jobs, collects shares, and submits anything at or above the network target back to the node as a block.
+The bridge polls the node for templates, hands out stratum jobs, collects shares, recomputes the RandomX hash of each one, and submits a share whose hash meets the network target back to the node as a block. The check runs in RandomX light mode, with one 256 MiB cache for the current key.
 
 Solo mining means exactly that. A found block pays the full subsidy to the address you configured. No block means no payout, however long you run.
 
@@ -79,12 +79,14 @@ Worth knowing: Regtest difficulty is trivial, so blocks arrive as fast as the mi
 | | |
 |---|---|
 | Template polling and stratum jobs | Working on Regtest |
-| Share validation and block submission | Working on Regtest |
+| Share validation (each share's RandomX hash recomputed) and block submission | Working on Regtest |
 | Multiple concurrent miners | Supported |
 | Testnet | Live since 2026-09-24, shipped by the miner installer |
 | Mainnet | Not launched, planned for Q4 2026 |
 
 ## Building
+
+The build compiles RandomX, so it needs `cmake` and a C++ compiler (`build-essential` on Debian or Ubuntu).
 
 ```bash
 git clone https://gitlab.com/zecnero/zecnero-bridge.git
