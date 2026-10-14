@@ -9,7 +9,7 @@
 
 [![spec](https://img.shields.io/badge/protocol%20specification-PDF-8250DF?style=flat-square)](https://zecnero.org/zecnero-protocol.pdf)
 [![website](https://img.shields.io/badge/zecnero.org-website-15181D?style=flat-square)](https://zecnero.org)
-[![discord](https://img.shields.io/badge/Discord-join-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/zecnero)
+[![discord](https://img.shields.io/badge/Discord-join-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/jphuzAXgd8)
 
 </div>
 
