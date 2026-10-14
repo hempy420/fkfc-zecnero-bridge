@@ -226,3 +226,25 @@ fn a_missing_file_says_which_one() {
         "{error}"
     );
 }
+
+#[test]
+fn each_connection_gets_an_equal_part_of_keep_jobs_and_at_least_two() {
+    let limits = |keep_jobs, max_connections| {
+        StratumConfig {
+            keep_jobs,
+            max_connections,
+            ..StratumConfig::default()
+        }
+        .job_limits()
+    };
+
+    assert_eq!(StratumConfig::default().job_limits(), (64, 2));
+    assert_eq!(limits(100, 32), (100, 3));
+
+    // keep_jobs must be larger than max_connections. Not larger, as in every
+    // file `generate` wrote before 0.1.2, or too small for two jobs each: it
+    // is raised to two per connection.
+    assert_eq!(limits(32, 32), (64, 2));
+    assert_eq!(limits(33, 32), (64, 2));
+    assert_eq!(limits(8, 1), (8, 8));
+}

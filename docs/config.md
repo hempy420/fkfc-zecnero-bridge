@@ -107,7 +107,7 @@ A top-level `network = ...`, as in `zecnerod.toml`, is accepted and ignored:
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `listen_addr` | socket address | `"127.0.0.1:3333"` | Where miners connect. `127.0.0.1` accepts miners on this machine only; `0.0.0.0:3333` accepts them from the network. |
-| `keep_jobs` | integer | `32` | How many recent jobs to keep, across every connection. A share for an older job is answered `Invalid job id`. |
+| `keep_jobs` | integer | `64` | How many recent jobs to keep, across every connection. Each connection holds `keep_jobs / max_connections` of them, at least 2, so one miner's new jobs never push out another's. Must be larger than `max_connections`; a smaller value is raised to 2 per connection, with a warning. A share for a job that is gone is answered `Job not found`. |
 | `max_connections` | integer | `32` | How many miners may be connected at once. |
 | `share_difficulty` | integer | unset | An easier target to issue jobs at, as a stratum difficulty `D`: the share target is `2^256 / D`, or the network target if that is easier. A share takes about `D` hashes, so one arrives about every `D / hashrate` seconds (10000 is about 10 s at 1 kH/s). The miner counts these shares as accepted; only shares that also meet the network target are submitted as blocks. Unset means the network target: every share is a block, and a solo miner can show nothing accepted for a long time. |
 

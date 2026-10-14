@@ -209,7 +209,7 @@ fn an_issued_job_has_a_zero_miner_nonce_and_the_session_s_extra_nonce() {
         generation: 1,
     });
 
-    let store = Mutex::new(crate::job::JobStore::new(4));
+    let store = Mutex::new(crate::job::JobStore::new(4, 4));
     let mut session = Session::new();
     let job = session.issue_job(&work, &store).unwrap();
 
@@ -253,4 +253,115 @@ async fn a_request_line_without_a_newline_cannot_grow_without_bound() {
 
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(buffer.len() <= MAX_LINE + 1);
+}
+
+/// A server over the template fixture, whose share target every hash meets,
+/// with a node that is never reached: no share in these tests is a block.
+fn server() -> Server {
+    use crate::config::NodeConfig;
+    use crate::job::header::tests::template;
+    use crate::job::{header, Work};
+    use crate::node::NodeClient;
+    use crate::pow::Verifier;
+
+    let template = template();
+    let network_target = header::check_template(&template, Network::Mainnet).unwrap();
+    let work = Arc::new(Work {
+        template: Arc::new(template),
+        seed_hash: [0x22; 32],
+        network_target,
+        share_target: crate::job::u256::U256::MAX,
+        generation: 1,
+    });
+
+    let node = NodeClient::new(&NodeConfig {
+        // Port 1: nothing serves it.
+        rpc_url: "http://127.0.0.1:1".to_string(),
+        rpc_user: Some("zecnero".to_string()),
+        rpc_password: Some("test".to_string()),
+        ..NodeConfig::default()
+    })
+    .unwrap();
+
+    let config = StratumConfig::default();
+    let (keep_jobs, per_connection) = config.job_limits();
+    let (_, work) = watch::channel(Some(work));
+
+    Server::new(
+        Arc::new(Mutex::new(JobStore::new(keep_jobs, per_connection))),
+        work,
+        Arc::new(node),
+        config,
+        Verifier::start().unwrap(),
+    )
+}
+
+/// A `login` request.
+fn login_request(id: u64) -> Request {
+    serde_json::from_value(json!({
+        "id": id,
+        "method": "login",
+        "params": {"login": "x", "pass": "x", "agent": "XMRig/6.26.0"},
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn forty_logins_on_one_connection_leave_another_miner_s_job_good() {
+    let server = server();
+
+    let mut other = Session::new();
+    let mut work = server.work.clone();
+    let reply: Value =
+        serde_json::from_str(&login(login_request(1), &mut other, &server, &mut work).unwrap())
+            .unwrap();
+    let theirs = reply["result"]["job"].clone();
+
+    // One connection logs in forty times. It is given one job, and every
+    // later login is answered with that job.
+    let mut busy = Session::new();
+    let mut work = server.work.clone();
+    let mut job_ids = std::collections::HashSet::new();
+
+    for id in 0..40 {
+        let reply: Value =
+            serde_json::from_str(&login(login_request(id), &mut busy, &server, &mut work).unwrap())
+                .unwrap();
+        assert_eq!(reply["result"]["status"], "OK");
+        assert_eq!(reply["result"]["id"], busy.id);
+        job_ids.insert(
+            reply["result"]["job"]["job_id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+
+    assert_eq!(job_ids.len(), 1, "a repeated login cuts no new job");
+    assert_eq!(server.store.lock().unwrap().held_by(&busy.id), 1);
+
+    // The other miner's job still takes a share, hashed for real.
+    let nonce = [5u8, 0, 0, 0];
+    let mut input = hex::decode(theirs["blob"].as_str().unwrap()).unwrap();
+    input[108..112].copy_from_slice(&nonce);
+    let vm = crate::pow::build_vm(crate::pow::build_cache(&[0x22; 32]).unwrap()).unwrap();
+    let hash = crate::pow::hash(&vm, &input).unwrap();
+
+    let submit_request: Request = serde_json::from_value(json!({
+        "id": 2,
+        "method": "submit",
+        "params": {
+            "id": other.id,
+            "job_id": theirs["job_id"],
+            "nonce": hex::encode(nonce),
+            "result": hex::encode(hash),
+            "algo": "rx/zecnero",
+        },
+    }))
+    .unwrap();
+
+    let reply: Value =
+        serde_json::from_str(&submit(submit_request, json!(2), &mut other, &server).await).unwrap();
+    assert_eq!(reply["result"]["status"], "OK", "{reply}");
+    assert!(!other.closing);
 }

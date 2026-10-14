@@ -99,10 +99,19 @@ pub async fn serve(listener: TcpListener, server: Arc<Server>) -> std::io::Resul
         tokio::spawn(async move {
             tracing::info!(%peer, connections, "miner connected");
 
-            if let Err(error) = session(stream, &server).await {
+            let mut connection = Session::new();
+
+            if let Err(error) = session(stream, &server, &mut connection).await {
                 tracing::debug!(%peer, %error, "miner disconnected");
             }
 
+            // A closed connection's jobs are worthless, and would hold room that
+            // the configured connections are owed.
+            server
+                .store
+                .lock()
+                .expect("job store lock is never poisoned")
+                .remove_owner(&connection.id);
             server.connections.fetch_sub(1, Ordering::SeqCst);
             tracing::info!(%peer, "miner disconnected");
         });
@@ -128,6 +137,10 @@ struct Session {
     /// Whether the miner has logged in.
     logged_in: bool,
 
+    /// The last job issued to this connection, which a repeated login is
+    /// answered with.
+    job: Option<JobParams>,
+
     /// Whether to close the connection once the current reply is written.
     closing: bool,
 }
@@ -144,6 +157,7 @@ impl Session {
             jobs_issued: 0,
             label: String::new(),
             logged_in: false,
+            job: None,
             closing: false,
         }
     }
@@ -177,28 +191,30 @@ impl Session {
         let job_id = store
             .lock()
             .expect("job store lock is never poisoned")
-            .insert(work.clone(), prefix);
+            .insert(&self.id, work.clone(), prefix);
 
-        Ok(JobParams {
+        let job = JobParams {
             job_id,
             algo: ALGORITHM,
             blob,
             target,
             seed_hash: hex::encode(work.seed_hash),
             height: work.template.height,
-        })
+        };
+        self.job = Some(job.clone());
+
+        Ok(job)
     }
 }
 
 /// Reads a miner's requests and pushes it jobs until the connection ends.
-async fn session(stream: TcpStream, server: &Server) -> std::io::Result<()> {
+async fn session(stream: TcpStream, server: &Server, session: &mut Session) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
 
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let mut buffer = Vec::with_capacity(512);
     let mut work = server.work.clone();
-    let mut session = Session::new();
 
     loop {
         tokio::select! {
@@ -211,7 +227,7 @@ async fn session(stream: TcpStream, server: &Server) -> std::io::Result<()> {
                     continue;
                 }
 
-                let reply = handle_request(&line, &mut session, server, &mut work).await;
+                let reply = handle_request(&line, session, server, &mut work).await;
 
                 if let Some(reply) = reply {
                     write_line(&mut writer, &reply).await?;
@@ -335,6 +351,23 @@ fn login(
     work: &mut watch::Receiver<Option<Arc<Work>>>,
 ) -> serde_json::Result<String> {
     let id = request.id.clone().unwrap_or(Value::Null);
+
+    // A connection logs in once. Another login is answered with its current
+    // job and changes nothing, so that repeating it cannot fill the job store.
+    if let (true, Some(job)) = (session.logged_in, session.job.clone()) {
+        tracing::debug!(miner = %session.label, "a miner logged in again, sending its current job");
+
+        return serde_json::to_string(&Response::ok(
+            id,
+            LoginResult {
+                id: session.id.clone(),
+                job,
+                status: "OK",
+                extensions: EXTENSIONS,
+            },
+        ));
+    }
+
     let params: LoginParams = serde_json::from_value(request.params).unwrap_or_default();
 
     session.label = if params.login.is_empty() {
@@ -418,7 +451,7 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
         .store
         .lock()
         .expect("job store lock is never poisoned")
-        .claim(&params.job_id, nonce, result);
+        .claim(&session.id, &params.job_id, nonce, result);
 
     let claim = match claim {
         Ok(claim) => claim,

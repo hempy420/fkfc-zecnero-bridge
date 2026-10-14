@@ -267,6 +267,10 @@ impl Default for MiningConfig {
     }
 }
 
+/// The fewest jobs a connection holds: its current job and the one before, so
+/// that a share found just before a new template on the same tip still counts.
+pub const MIN_JOBS_PER_CONNECTION: usize = 2;
+
 /// How to serve miners.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -274,8 +278,13 @@ pub struct StratumConfig {
     /// Where to listen for miners.
     pub listen_addr: SocketAddr,
 
-    /// How many recent jobs to keep, across every connection. A share for an
-    /// older job is answered `Invalid job id`.
+    /// How many recent jobs to keep, across every connection.
+    ///
+    /// Each connection holds an equal part of them, so its own new jobs push
+    /// out its own old ones and never another miner's (see
+    /// [`StratumConfig::job_limits`]). It must be larger than
+    /// `max_connections`. A share for a job that is gone is answered
+    /// `Job not found`.
     pub keep_jobs: usize,
 
     /// How many miners may be connected at once.
@@ -294,9 +303,28 @@ impl Default for StratumConfig {
     fn default() -> Self {
         Self {
             listen_addr: "127.0.0.1:3333".parse().expect("valid socket address"),
-            keep_jobs: 32,
+            keep_jobs: 64,
             max_connections: 32,
             share_difficulty: None,
         }
+    }
+}
+
+impl StratumConfig {
+    /// How many jobs to keep in all, and how many for one connection.
+    ///
+    /// A connection holds `keep_jobs / max_connections` jobs, and at least
+    /// [`MIN_JOBS_PER_CONNECTION`]. A `keep_jobs` too small for that, such as
+    /// the 32 jobs for 32 connections that `generate` wrote before 0.1.2, is
+    /// raised to it rather than refused, so that an existing configuration
+    /// keeps working.
+    pub fn job_limits(&self) -> (usize, usize) {
+        let connections = self.max_connections.max(1);
+        let per_connection = (self.keep_jobs / connections).max(MIN_JOBS_PER_CONNECTION);
+
+        (
+            self.keep_jobs.max(per_connection * connections),
+            per_connection,
+        )
     }
 }

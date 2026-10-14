@@ -45,7 +45,20 @@ pub async fn run(config: Config) -> Result<(), BridgeError> {
     // the miner's word for it, so the RandomX library is checked first.
     let verifier = Verifier::start()?;
     let node = Arc::new(NodeClient::new(&config.node)?);
-    let store = Arc::new(Mutex::new(JobStore::new(config.stratum.keep_jobs)));
+
+    let (keep_jobs, per_connection) = config.stratum.job_limits();
+
+    if keep_jobs != config.stratum.keep_jobs {
+        tracing::warn!(
+            "keep_jobs = {} must be larger than max_connections = {}, with room for {per_connection} \
+             jobs per connection: keeping {keep_jobs}. Set keep_jobs = {keep_jobs} or more in the \
+             config file",
+            config.stratum.keep_jobs,
+            config.stratum.max_connections,
+        );
+    }
+
+    let store = Arc::new(Mutex::new(JobStore::new(keep_jobs, per_connection)));
     let (work_tx, work_rx) = watch::channel(None);
 
     let listen_addr = config.stratum.listen_addr;
