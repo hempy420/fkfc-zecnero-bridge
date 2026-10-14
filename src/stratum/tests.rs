@@ -366,6 +366,248 @@ async fn forty_logins_on_one_connection_leave_another_miner_s_job_good() {
     assert!(!other.closing);
 }
 
+/// Logs `session` in and returns its first job.
+fn logged_in(server: &Server, session: &mut Session, request: Request) -> Value {
+    let mut work = server.work.clone();
+    let reply: Value =
+        serde_json::from_str(&login(request, session, server, &mut work).unwrap()).unwrap();
+
+    reply["result"]["job"].clone()
+}
+
+/// Submits `result` for `job` with the miner nonce `[nonce, 0, 0, 0]`, and
+/// returns the reply's error message, or its status.
+async fn send(
+    server: &Server,
+    session: &mut Session,
+    job: &Value,
+    nonce: u8,
+    result: [u8; 32],
+    algo: Option<&str>,
+) -> String {
+    let mut params = json!({
+        "id": session.id,
+        "job_id": job["job_id"],
+        "nonce": hex::encode([nonce, 0, 0, 0]),
+        "result": hex::encode(result),
+    });
+
+    if let Some(algo) = algo {
+        params["algo"] = json!(algo);
+    }
+
+    send_params(server, session, params).await
+}
+
+/// Submits a share with `params` as the miner wrote them, and returns the
+/// reply's error message, or its status.
+async fn send_params(server: &Server, session: &mut Session, params: Value) -> String {
+    let request: Request =
+        serde_json::from_value(json!({"id": 2, "method": "submit", "params": params})).unwrap();
+    let reply: Value =
+        serde_json::from_str(&submit(request, json!(2), session, server).await).unwrap();
+
+    reply["error"]["message"]
+        .as_str()
+        .or_else(|| reply["result"]["status"].as_str())
+        .unwrap()
+        .to_string()
+}
+
+/// The RandomX hash of `job`'s blob with the miner nonce `[nonce, 0, 0, 0]`.
+fn job_hash(job: &Value, nonce: u8) -> [u8; 32] {
+    let mut input = hex::decode(job["blob"].as_str().unwrap()).unwrap();
+    input[108..112].copy_from_slice(&[nonce, 0, 0, 0]);
+    let vm = crate::pow::build_vm(crate::pow::build_cache(&[0x22; 32]).unwrap()).unwrap();
+
+    crate::pow::hash(&vm, &input).unwrap()
+}
+
+#[tokio::test]
+async fn bad_shares_short_of_five_in_a_row_keep_the_connection() {
+    let server = server();
+    let mut miner = Session::new();
+    let job = logged_in(&server, &mut miner, login_request(1));
+
+    // A zero result meets the share target, and is not the hash of the blob.
+    for nonce in 1..=4 {
+        let reply = send(
+            &server,
+            &mut miner,
+            &job,
+            nonce,
+            [0; 32],
+            Some("rx/zecnero"),
+        )
+        .await;
+        assert_eq!(reply, "Invalid share");
+        assert!(!miner.closing);
+    }
+
+    // An accepted share starts the count again.
+    let good = job_hash(&job, 9);
+    let reply = send(&server, &mut miner, &job, 9, good, Some("rx/zecnero")).await;
+    assert_eq!(reply, "OK");
+
+    for nonce in 10..=13 {
+        let reply = send(
+            &server,
+            &mut miner,
+            &job,
+            nonce,
+            [0; 32],
+            Some("rx/zecnero"),
+        )
+        .await;
+        assert_eq!(reply, "Invalid share");
+        assert!(!miner.closing);
+    }
+
+    assert_eq!(miner.bad_shares, 4);
+}
+
+#[tokio::test]
+async fn the_fifth_bad_share_in_a_row_closes_the_connection_after_its_reply() {
+    let server = server();
+    let mut miner = Session::new();
+    let job = logged_in(&server, &mut miner, login_request(1));
+
+    for nonce in 1..=4 {
+        let reply = send(
+            &server,
+            &mut miner,
+            &job,
+            nonce,
+            [0; 32],
+            Some("rx/zecnero"),
+        )
+        .await;
+        assert_eq!(reply, "Invalid share");
+    }
+
+    assert!(!miner.closing);
+
+    // The fifth is still answered: the session closes the connection once
+    // this reply is written.
+    let reply = send(&server, &mut miner, &job, 5, [0; 32], Some("rx/zecnero")).await;
+    assert_eq!(reply, "Invalid share");
+    assert!(miner.closing);
+}
+
+#[tokio::test]
+async fn late_and_repeated_shares_neither_count_nor_reset_the_count() {
+    let server = server();
+    let mut miner = Session::new();
+    let old = logged_in(&server, &mut miner, login_request(1));
+
+    for nonce in 1..=4 {
+        let reply = send(
+            &server,
+            &mut miner,
+            &old,
+            nonce,
+            [0; 32],
+            Some("rx/zecnero"),
+        )
+        .await;
+        assert_eq!(reply, "Invalid share");
+    }
+
+    let reply = send(&server, &mut miner, &old, 1, [0; 32], Some("rx/zecnero")).await;
+    assert_eq!(reply, "Duplicate share");
+
+    // Newer work makes the first job late.
+    let current = server.work.borrow().clone().unwrap();
+    let newer = Arc::new(Work {
+        generation: 2,
+        ..(*current).clone()
+    });
+    let new_job = serde_json::to_value(miner.issue_job(&newer, &server.store).unwrap()).unwrap();
+    server.store.lock().unwrap().retire_before(2);
+
+    for nonce in 20..=29 {
+        let reply = send(
+            &server,
+            &mut miner,
+            &old,
+            nonce,
+            [0; 32],
+            Some("rx/zecnero"),
+        )
+        .await;
+        assert_eq!(reply, "Job not found");
+    }
+
+    assert!(!miner.closing);
+    assert_eq!(miner.bad_shares, 4);
+
+    // The next bad share is the fifth in a row.
+    let reply = send(
+        &server,
+        &mut miner,
+        &new_job,
+        1,
+        [0; 32],
+        Some("rx/zecnero"),
+    )
+    .await;
+    assert_eq!(reply, "Invalid share");
+    assert!(miner.closing);
+}
+
+#[tokio::test]
+async fn unreadable_fields_and_another_algorithm_are_bad_shares() {
+    let server = server();
+
+    // Before login a share is refused, and is not counted.
+    let mut stranger = Session::new();
+    let reply = send_params(
+        &server,
+        &mut stranger,
+        json!({"id": "x", "job_id": "1", "nonce": "01000000", "result": "00".repeat(32)}),
+    )
+    .await;
+    assert_eq!(reply, "Unauthenticated");
+    assert_eq!(stranger.bad_shares, 0);
+
+    let mut miner = Session::new();
+    let job = logged_in(&server, &mut miner, login_request(1));
+    let id = miner.id.clone();
+
+    // A share named for an algorithm other than rx/zecnero.
+    let reply = send(&server, &mut miner, &job, 1, [0; 32], Some("rx/0")).await;
+    assert_eq!(reply, "Unauthenticated");
+
+    // A nonce that is not four bytes, a result that is not hex, and fields
+    // that are not a share at all.
+    let reply = send_params(
+        &server,
+        &mut miner,
+        json!({"id": id, "job_id": job["job_id"], "nonce": "01", "result": "00".repeat(32)}),
+    )
+    .await;
+    assert_eq!(reply, "Malformed share");
+
+    let reply = send_params(
+        &server,
+        &mut miner,
+        json!({"id": id, "job_id": job["job_id"], "nonce": "01000000", "result": "zz"}),
+    )
+    .await;
+    assert_eq!(reply, "Malformed share");
+    assert_eq!(miner.bad_shares, 3);
+    assert!(!miner.closing);
+
+    let reply = send_params(&server, &mut miner, json!({"id": id})).await;
+    assert_eq!(reply, "Malformed share");
+
+    // A wrong hash is the fifth in a row.
+    let reply = send(&server, &mut miner, &job, 2, [0; 32], None).await;
+    assert_eq!(reply, "Invalid share");
+    assert_eq!(miner.bad_shares, 5);
+    assert!(miner.closing);
+}
+
 #[test]
 fn miner_text_is_kept_without_control_characters_and_cut_to_64() {
     assert_eq!(printable("rig-1"), "rig-1");

@@ -35,6 +35,9 @@ pub const MAX_LINE: usize = 4096;
 /// The most characters of miner-supplied text the bridge stores or logs.
 pub const MAX_MINER_TEXT: usize = 64;
 
+/// How many bad shares in a row close a connection.
+pub const MAX_BAD_SHARES: u32 = 5;
+
 /// Miner-supplied text as the bridge stores and logs it: without control
 /// characters, so that a newline cannot start a forged log line, and cut to
 /// [`MAX_MINER_TEXT`] characters.
@@ -156,6 +159,9 @@ struct Session {
 
     /// Whether to close the connection once the current reply is written.
     closing: bool,
+
+    /// Bad shares since the last accepted one.
+    bad_shares: u32,
 }
 
 impl Session {
@@ -172,6 +178,21 @@ impl Session {
             logged_in: false,
             job: None,
             closing: false,
+            bad_shares: 0,
+        }
+    }
+
+    /// Counts a bad share, and closes the connection after the reply to the
+    /// [`MAX_BAD_SHARES`]th in a row.
+    ///
+    /// Bad shares cost the miner nothing and the bridge a hash each, so they
+    /// cannot go on for long. A few are answered first, so that a miner whose
+    /// shares are refused reads why before it is cut off.
+    fn bad_share(&mut self) {
+        self.bad_shares += 1;
+
+        if self.bad_shares >= MAX_BAD_SHARES {
+            self.closing = true;
         }
     }
 
@@ -432,13 +453,13 @@ fn login(
 
 /// Answers a `submit`, submitting the block if the share is one.
 ///
-/// A share whose proof of work is not the one the miner sent closes the
-/// connection, so that shares which cost the miner nothing cannot keep the
-/// hashing thread busy.
+/// A bad share counts toward closing the connection (see
+/// [`Session::bad_share`]), so that shares which cost the miner nothing cannot
+/// keep the hashing thread busy.
 async fn submit(request: Request, id: Value, session: &mut Session, server: &Server) -> String {
     let params: SubmitParams = match serde_json::from_value(request.params) {
         Ok(params) => params,
-        Err(_) => return error_reply(id, "Malformed share"),
+        Err(_) => return malformed(id, session),
     };
 
     if !session.logged_in || params.id != session.id {
@@ -449,6 +470,7 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
         if algo != ALGORITHM {
             let algo = printable(algo);
             tracing::warn!(%algo, "a miner submitted a share for another algorithm");
+            session.bad_share();
             return error_reply(id, "Unauthenticated");
         }
     }
@@ -457,7 +479,7 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
         decode_array::<MINER_NONCE_LEN>(&params.nonce),
         decode_array::<32>(&params.result),
     ) else {
-        return error_reply(id, "Malformed share");
+        return malformed(id, session);
     };
 
     let job_id = printable(&params.job_id);
@@ -490,12 +512,10 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
 
     let share = match claim.judge(&computed) {
         Ok(share) => share,
-        Err(error) => {
-            session.closing = error == ShareError::InvalidShare;
-
-            return rejected(id, session, &job_id, error);
-        }
+        Err(error) => return rejected(id, session, &job_id, error),
     };
+
+    session.bad_shares = 0;
 
     let Share::Block(block) = share else {
         tracing::info!(miner = %session.label, %job_id, "share accepted");
@@ -569,7 +589,9 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
 
 /// Logs a rejected share and answers it with the message the miner shows its
 /// operator.
-fn rejected(id: Value, session: &Session, job_id: &str, error: ShareError) -> String {
+///
+/// A bad share counts toward closing the connection.
+fn rejected(id: Value, session: &mut Session, job_id: &str, error: ShareError) -> String {
     tracing::info!(
         miner = %session.label,
         %job_id,
@@ -577,7 +599,18 @@ fn rejected(id: Value, session: &Session, job_id: &str, error: ShareError) -> St
         "rejected a share",
     );
 
+    if error.is_bad() {
+        session.bad_share();
+    }
+
     error_reply(id, &error.to_string())
+}
+
+/// Answers a share whose fields cannot be read, which counts as a bad share.
+fn malformed(id: Value, session: &mut Session) -> String {
+    session.bad_share();
+
+    error_reply(id, "Malformed share")
 }
 
 /// Answers a `keepalived`.

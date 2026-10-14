@@ -13,8 +13,11 @@ These fixes come from reports in #bugs.
 
 - The RandomX hash of every share is recomputed in light mode, under its job's key, before either
   target is checked. A share whose hash is not the one the miner sent is refused with
-  `Invalid share`, closes the connection, and never reaches `submitblock`. The node is given at
-  most one block per template, one at a time.
+  `Invalid share` and never reaches `submitblock`. The node is given at most one block per
+  template, one at a time.
+- A bad share (a wrong hash, an algorithm other than `rx/zecnero`, or fields that cannot be read)
+  is answered with its error, and the fifth in a row closes the connection, so a miner whose
+  shares are refused can read why before it is cut off. An accepted share starts the count again.
 - A repeated `login` on a connection returns its current job instead of issuing a new one, and
   each connection holds its own part of `keep_jobs`, so one connection can no longer push another
   miner's jobs out. A share for a job the bridge no longer holds is answered `Job not found`.

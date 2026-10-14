@@ -108,6 +108,15 @@ pub enum ShareError {
     InvalidShare,
 }
 
+impl ShareError {
+    /// Whether the share is bad: its proof of work is wrong. Bad shares in a
+    /// row close a connection. A late or repeated share, and one below the
+    /// target, does not count.
+    pub fn is_bad(self) -> bool {
+        matches!(self, Self::InvalidShare)
+    }
+}
+
 /// The jobs the bridge has issued recently, across every connection.
 ///
 /// Each connection holds at most `per_connection` of them: its new job drops
