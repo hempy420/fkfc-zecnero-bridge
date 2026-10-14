@@ -365,3 +365,95 @@ async fn forty_logins_on_one_connection_leave_another_miner_s_job_good() {
     assert_eq!(reply["result"]["status"], "OK", "{reply}");
     assert!(!other.closing);
 }
+
+#[test]
+fn miner_text_is_kept_without_control_characters_and_cut_to_64() {
+    assert_eq!(printable("rig-1"), "rig-1");
+    assert_eq!(
+        printable("rig\nfound a block\r\t\u{1b}[31m"),
+        "rigfound a block[31m"
+    );
+    assert_eq!(
+        printable(&"\u{e9}".repeat(100)).chars().count(),
+        MAX_MINER_TEXT
+    );
+}
+
+/// Log output written to memory.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Everything this test binary logs from the first call on. A global
+/// subscriber: a thread-local one misses events while other tests run.
+fn captured_log() -> Captured {
+    static LOG: std::sync::OnceLock<Captured> = std::sync::OnceLock::new();
+
+    LOG.get_or_init(|| {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("no other global subscriber");
+
+        captured
+    })
+    .clone()
+}
+
+#[tokio::test]
+async fn a_newline_in_a_miner_s_label_cannot_start_a_log_line() {
+    let log = captured_log();
+    let server = server();
+    let mut session = Session::new();
+    let mut work = server.work.clone();
+    let forged = "found a block height=1";
+
+    let request: Request = serde_json::from_value(json!({
+        "id": 1,
+        "method": "login",
+        "params": {
+            "login": format!("rig\n{forged}"),
+            "pass": "x",
+            "agent": format!("XMRig/6.26.0\n{forged}"),
+        },
+    }))
+    .unwrap();
+    login(request, &mut session, &server, &mut work).unwrap();
+    assert_eq!(session.label, format!("rig{forged}"));
+
+    // A method and a job identifier with a newline, which are logged too.
+    let unknown = json!({"id": 2, "method": format!("nope\n{forged}"), "params": {}});
+    handle_request(&unknown.to_string(), &mut session, &server, &mut work).await;
+
+    let share = json!({
+        "id": 3,
+        "method": "submit",
+        "params": {
+            "id": session.id,
+            "job_id": format!("x\n{forged}"),
+            "nonce": "01000000",
+            "result": "00".repeat(32),
+        },
+    });
+    let reply = handle_request(&share.to_string(), &mut session, &server, &mut work).await;
+    assert!(reply.unwrap().contains("Invalid job id"));
+
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains(&format!("miner=rig{forged}")), "{log}");
+    assert!(log.contains(&format!("method=nope{forged}")), "{log}");
+    assert!(log.contains(&format!("job_id=x{forged}")), "{log}");
+    assert!(!log.lines().any(|line| line.starts_with(forged)), "{log}");
+}

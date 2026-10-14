@@ -32,6 +32,19 @@ mod tests;
 /// the bridge's memory without bound.
 pub const MAX_LINE: usize = 4096;
 
+/// The most characters of miner-supplied text the bridge stores or logs.
+pub const MAX_MINER_TEXT: usize = 64;
+
+/// Miner-supplied text as the bridge stores and logs it: without control
+/// characters, so that a newline cannot start a forged log line, and cut to
+/// [`MAX_MINER_TEXT`] characters.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_MINER_TEXT)
+        .collect()
+}
+
 /// Everything a connection needs to serve a miner.
 #[derive(Debug)]
 pub struct Server {
@@ -329,6 +342,7 @@ async fn handle_request(
         "submit" => return Some(submit(request, id, session, server).await),
         "keepalived" => keepalived(request, id.clone(), session),
         method => {
+            let method = printable(method);
             tracing::warn!(%method, "a miner called a method the bridge does not have");
             serde_json::to_string(&Response::<()>::error(id, "Unknown method".to_string()))
         }
@@ -370,11 +384,11 @@ fn login(
 
     let params: LoginParams = serde_json::from_value(request.params).unwrap_or_default();
 
-    session.label = if params.login.is_empty() {
-        params.agent.clone()
+    session.label = printable(if params.login.is_empty() {
+        &params.agent
     } else {
-        params.login.clone()
-    };
+        &params.login
+    });
 
     // `borrow_and_update` marks this work as seen, so the connection is not
     // immediately pushed the job it is about to be given here.
@@ -399,7 +413,7 @@ fn login(
 
     tracing::info!(
         miner = %session.label,
-        agent = %params.agent,
+        agent = %printable(&params.agent),
         session = %session.id,
         height = job.height,
         "miner logged in",
@@ -433,6 +447,7 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
 
     if let Some(algo) = &params.algo {
         if algo != ALGORITHM {
+            let algo = printable(algo);
             tracing::warn!(%algo, "a miner submitted a share for another algorithm");
             return error_reply(id, "Unauthenticated");
         }
@@ -445,6 +460,8 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
         return error_reply(id, "Malformed share");
     };
 
+    let job_id = printable(&params.job_id);
+
     // The lock is released before hashing and before the node is called, so
     // one slow share cannot hold up every other connection's.
     let claim = server
@@ -455,7 +472,7 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
 
     let claim = match claim {
         Ok(claim) => claim,
-        Err(error) => return rejected(id, session, &params.job_id, error),
+        Err(error) => return rejected(id, session, &job_id, error),
     };
 
     let computed = match server
@@ -476,12 +493,12 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
         Err(error) => {
             session.closing = error == ShareError::InvalidShare;
 
-            return rejected(id, session, &params.job_id, error);
+            return rejected(id, session, &job_id, error);
         }
     };
 
     let Share::Block(block) = share else {
-        tracing::info!(miner = %session.label, job_id = %params.job_id, "share accepted");
+        tracing::info!(miner = %session.label, %job_id, "share accepted");
 
         return ok_reply(id, "OK");
     };
