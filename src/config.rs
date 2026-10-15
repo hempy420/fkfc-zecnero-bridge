@@ -336,7 +336,8 @@ pub struct StratumConfig {
 
     /// How many bad shares (a wrong proof of work, or an unreadable share) one
     /// source address may send, across its connections, before it is refused
-    /// for `ban_secs`. An accepted share from the address clears the count.
+    /// for `ban_secs`. The count survives reconnecting and lapses `ban_secs`
+    /// after the address's last bad share; an accepted share clears it.
     pub ban_after_bad_shares: u32,
 
     /// Seconds a source address is refused after it reaches

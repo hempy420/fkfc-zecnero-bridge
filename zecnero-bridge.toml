@@ -83,7 +83,8 @@ write_timeout_secs = 30
 
 # How many bad shares (a wrong proof of work, or an unreadable share) one
 # source address may send, across its connections, before it is refused for
-# ban_secs. An accepted share from the address clears the count.
+# ban_secs. The count survives reconnecting and lapses ban_secs after the last
+# bad share; an accepted share from the address clears it.
 ban_after_bad_shares = 20
 
 # Seconds a source address is refused after it reaches ban_after_bad_shares.
