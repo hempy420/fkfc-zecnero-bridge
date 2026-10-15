@@ -1,7 +1,9 @@
 //! The stratum server the miner connects to.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rand::{rng, RngCore};
 use serde_json::Value;
@@ -35,8 +37,268 @@ pub const MAX_LINE: usize = 4096;
 /// The most characters of miner-supplied text the bridge stores or logs.
 pub const MAX_MINER_TEXT: usize = 64;
 
-/// How many bad shares in a row close a connection.
+/// How many bad shares in a row close a single connection. A source address's
+/// bad shares are counted separately, across its connections, in [`Peers`].
 pub const MAX_BAD_SHARES: u32 = 5;
+
+/// How long to wait after the listener fails to accept a connection before
+/// trying again, so that a transient error (the process out of file
+/// descriptors, the kernel out of buffers) does not stop the bridge or spin it.
+const ACCEPT_RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// How often [`Peers`] drops addresses it no longer needs to remember, at most.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The per-source-address limits: how many connections an address holds at
+/// once, how many bad shares it has sent, and until when it is refused.
+///
+/// A single address that opens many idle connections, or sends a stream of
+/// shares with a wrong proof of work, is stopped here without affecting miners
+/// at other addresses.
+#[derive(Debug)]
+pub struct Peers {
+    inner: Mutex<PeerTable>,
+
+    /// The most connections to hold in all ([`StratumConfig::max_connections`]).
+    max_total: usize,
+
+    /// The most connections one address may hold
+    /// ([`StratumConfig::max_connections_per_address`]).
+    max_per_address: usize,
+
+    /// Bad shares from one address that trigger a ban, or 0 to never ban
+    /// ([`StratumConfig::ban_after_bad_shares`]).
+    ban_after: u32,
+
+    /// How long a ban lasts ([`StratumConfig::ban_secs`]).
+    ban: Duration,
+}
+
+/// The connection counts and ban state, behind one lock.
+#[derive(Debug, Default)]
+struct PeerTable {
+    /// Connections held across every address.
+    total: usize,
+
+    /// The state of each address that holds a connection, is banned, or sent a
+    /// bad share within the ban window.
+    addresses: HashMap<IpAddr, PeerState>,
+
+    /// The next time the table may be pruned, or `None` before the first prune.
+    next_prune: Option<Instant>,
+}
+
+impl PeerTable {
+    /// Drops the addresses that hold no connection, are not banned, and sent no
+    /// bad share within `window`, at most once per [`PRUNE_INTERVAL`], so the
+    /// table stays bounded without a scan on every call.
+    fn prune(&mut self, now: Instant, window: Duration) {
+        if self.next_prune.is_some_and(|at| now < at) {
+            return;
+        }
+
+        self.addresses.retain(|_, state| state.needed(now, window));
+        self.next_prune = Some(now + PRUNE_INTERVAL);
+    }
+}
+
+/// One source address's connection count and bad-share history.
+#[derive(Debug, Default)]
+struct PeerState {
+    /// Connections this address holds now.
+    connections: usize,
+
+    /// Bad shares since this address's last accepted share, within the ban
+    /// window.
+    bad_shares: u32,
+
+    /// When this address's last bad share arrived.
+    last_bad_share: Option<Instant>,
+
+    /// When a ban lifts, if the address is banned.
+    banned_until: Option<Instant>,
+}
+
+impl PeerState {
+    /// Whether the address sent a bad share within `window`, so its count still
+    /// stands. An address that reconnects one connection at a time keeps it.
+    fn recent_bad_share(&self, now: Instant, window: Duration) -> bool {
+        self.bad_shares > 0 && self.last_bad_share.is_some_and(|at| at + window > now)
+    }
+
+    /// Whether the address must be remembered: it holds a connection, is
+    /// banned, or has a bad-share count that still stands.
+    fn needed(&self, now: Instant, window: Duration) -> bool {
+        self.connections > 0
+            || self.banned_until.is_some_and(|until| until > now)
+            || self.recent_bad_share(now, window)
+    }
+}
+
+/// Why a connection was not admitted.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Rejection {
+    /// `max_connections` is reached.
+    Full,
+
+    /// The address holds `max_connections_per_address` already.
+    TooManyForAddress,
+
+    /// The address is banned for sending too many bad shares.
+    Banned,
+}
+
+impl Rejection {
+    /// A reason to log, in a few words.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "max_connections reached",
+            Self::TooManyForAddress => "max_connections_per_address reached",
+            Self::Banned => "address banned for bad shares",
+        }
+    }
+}
+
+impl Peers {
+    /// Empty limits from the configuration.
+    pub fn new(max_total: usize, max_per_address: usize, ban_after: u32, ban: Duration) -> Self {
+        Self {
+            inner: Mutex::new(PeerTable::default()),
+            max_total: max_total.max(1),
+            max_per_address: max_per_address.max(1),
+            ban_after,
+            ban,
+        }
+    }
+
+    /// Admits a connection from `ip`, or says why not. A ban that has expired
+    /// is cleared and the address treated as new.
+    pub fn admit(&self, ip: IpAddr, now: Instant) -> Result<(), Rejection> {
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("peer table lock is never poisoned");
+
+        inner.prune(now, self.ban);
+
+        if let Some(state) = inner.addresses.get_mut(&ip) {
+            match state.banned_until {
+                Some(until) if until > now => return Err(Rejection::Banned),
+                Some(_) => {
+                    state.banned_until = None;
+                    state.bad_shares = 0;
+                    state.last_bad_share = None;
+                }
+                None => {}
+            }
+        }
+
+        if inner.total >= self.max_total {
+            return Err(Rejection::Full);
+        }
+
+        let held = inner
+            .addresses
+            .get(&ip)
+            .map_or(0, |state| state.connections);
+
+        if held >= self.max_per_address {
+            return Err(Rejection::TooManyForAddress);
+        }
+
+        inner.total += 1;
+        inner.addresses.entry(ip).or_default().connections += 1;
+
+        Ok(())
+    }
+
+    /// Releases a closed connection. The address is forgotten once it holds no
+    /// connection, is not banned and has no bad share within the ban window;
+    /// otherwise its count stands for the next connection.
+    pub fn release(&self, ip: IpAddr, now: Instant) {
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("peer table lock is never poisoned");
+
+        inner.total = inner.total.saturating_sub(1);
+
+        if let Some(state) = inner.addresses.get_mut(&ip) {
+            state.connections = state.connections.saturating_sub(1);
+
+            if !state.needed(now, self.ban) {
+                inner.addresses.remove(&ip);
+            }
+        }
+    }
+
+    /// Counts a bad share from `ip` and returns whether that address is now
+    /// banned. The count runs across the address's connections, including one
+    /// connection after another, and lapses `ban_secs` after its last bad share.
+    /// Banning off (`ban_after` 0) never bans.
+    pub fn record_bad_share(&self, ip: IpAddr, now: Instant) -> bool {
+        if self.ban_after == 0 {
+            return false;
+        }
+
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("peer table lock is never poisoned");
+        inner.prune(now, self.ban);
+
+        let state = inner.addresses.entry(ip).or_default();
+
+        if !state.recent_bad_share(now, self.ban) {
+            state.bad_shares = 0;
+        }
+
+        state.bad_shares += 1;
+        state.last_bad_share = Some(now);
+
+        if state.bad_shares >= self.ban_after {
+            state.banned_until = Some(now + self.ban);
+            return true;
+        }
+
+        false
+    }
+
+    /// How many addresses the table remembers, for tests that it stays bounded.
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("peer table lock is never poisoned")
+            .addresses
+            .len()
+    }
+
+    /// Clears an address's bad-share count after one of its shares is accepted.
+    pub fn record_good_share(&self, ip: IpAddr) {
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("peer table lock is never poisoned");
+
+        if let Some(state) = inner.addresses.get_mut(&ip) {
+            state.bad_shares = 0;
+        }
+    }
+}
+
+/// Something that yields miner connections. A trait so that [`serve_with`] can
+/// be tested against a listener that returns errors.
+trait Accept {
+    /// Accepts the next connection, as [`TcpListener::accept`].
+    async fn accept(&self) -> std::io::Result<(TcpStream, SocketAddr)>;
+}
+
+impl Accept for TcpListener {
+    async fn accept(&self) -> std::io::Result<(TcpStream, SocketAddr)> {
+        TcpListener::accept(self).await
+    }
+}
 
 /// Miner-supplied text as the bridge stores and logs it: without control
 /// characters, so that a newline cannot start a forged log line, and cut to
@@ -66,8 +328,8 @@ pub struct Server {
     /// Recomputes the proof of work of every share.
     pub verifier: Verifier,
 
-    /// How many miners are connected.
-    connections: AtomicUsize,
+    /// Per-source-address connection counts and bans.
+    peers: Peers,
 
     /// The generation of the last work a block went to the node for. Held
     /// while a block is submitted, so blocks go to the node one at a time.
@@ -83,39 +345,65 @@ impl Server {
         config: StratumConfig,
         verifier: Verifier,
     ) -> Self {
+        let peers = Peers::new(
+            config.max_connections,
+            config.max_connections_per_address,
+            config.ban_after_bad_shares,
+            Duration::from_secs(config.ban_secs),
+        );
+
         Self {
             store,
             work,
             node,
             config,
             verifier,
-            connections: AtomicUsize::new(0),
+            peers,
             submitted: tokio::sync::Mutex::new(None),
         }
     }
 }
 
-/// Serves miners until the listener fails.
+/// Serves miners until interrupted. An accept error is logged and retried, so
+/// the bridge keeps serving the miners it has.
 pub async fn serve(listener: TcpListener, server: Arc<Server>) -> std::io::Result<()> {
-    tracing::info!(addr = ?listener.local_addr()?, "listening for miners");
+    serve_with(listener, server, ACCEPT_RETRY_PAUSE).await
+}
 
+/// [`serve`] over any [`Accept`], with the pause after an accept error given,
+/// so a test can inject errors and keep the pause short.
+async fn serve_with<A: Accept>(
+    listener: A,
+    server: Arc<Server>,
+    accept_retry_pause: Duration,
+) -> std::io::Result<()> {
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            // A failed accept does not stop the bridge: the miners it already
+            // serves keep mining, and a new one can connect once the condition
+            // (too many open files, no buffers) clears.
+            Err(error) => {
+                tracing::warn!(%error, "could not accept a connection, retrying");
+                tokio::time::sleep(accept_retry_pause).await;
+                continue;
+            }
+        };
 
-        let connections = server.connections.fetch_add(1, Ordering::SeqCst) + 1;
+        let ip = peer.ip();
 
-        if connections > server.config.max_connections {
-            server.connections.fetch_sub(1, Ordering::SeqCst);
-            tracing::warn!(%peer, "refusing a miner: max_connections reached");
+        if let Err(rejection) = server.peers.admit(ip, Instant::now()) {
+            tracing::warn!(%peer, reason = rejection.as_str(), "refusing a miner");
             continue;
         }
 
         let server = server.clone();
 
         tokio::spawn(async move {
-            tracing::info!(%peer, connections, "miner connected");
+            tracing::info!(%peer, "miner connected");
 
             let mut connection = Session::new();
+            connection.addr = ip;
 
             if let Err(error) = session(stream, &server, &mut connection).await {
                 tracing::debug!(%peer, %error, "miner disconnected");
@@ -128,7 +416,7 @@ pub async fn serve(listener: TcpListener, server: Arc<Server>) -> std::io::Resul
                 .lock()
                 .expect("job store lock is never poisoned")
                 .remove_owner(&connection.id);
-            server.connections.fetch_sub(1, Ordering::SeqCst);
+            server.peers.release(ip, Instant::now());
             tracing::info!(%peer, "miner disconnected");
         });
     }
@@ -136,6 +424,9 @@ pub async fn serve(listener: TcpListener, server: Arc<Server>) -> std::io::Resul
 
 /// One miner's connection.
 struct Session {
+    /// The source address, for the per-address bad-share count in [`Peers`].
+    addr: IpAddr,
+
     /// The identifier the miner echoes in every `submit`.
     id: String,
 
@@ -171,6 +462,7 @@ impl Session {
         rng().fill_bytes(&mut random);
 
         Self {
+            addr: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             id: hex::encode(&random[..8]),
             extra_nonce_prefix: random[8..].try_into().expect("four bytes"),
             jobs_issued: 0,
@@ -250,12 +542,34 @@ async fn session(stream: TcpStream, server: &Server, session: &mut Session) -> s
     let mut buffer = Vec::with_capacity(512);
     let mut work = server.work.clone();
 
+    let login_timeout = Duration::from_secs(server.config.login_timeout_secs);
+    let idle_timeout = Duration::from_secs(server.config.idle_timeout_secs);
+    let write_timeout = Duration::from_secs(server.config.write_timeout_secs);
+
+    // The connection is closed if the miner sends nothing for this long:
+    // `login_timeout` until it logs in, then `idle_timeout`. A job pushed to the
+    // miner is not the miner sending, so it does not reset the deadline.
+    let mut last_request = tokio::time::Instant::now();
+
     loop {
+        let timeout = if session.logged_in {
+            idle_timeout
+        } else {
+            login_timeout
+        };
+
         tokio::select! {
+            _ = tokio::time::sleep_until(last_request + timeout) => {
+                tracing::debug!(miner = %session.label, "closing a connection that sent nothing");
+                return Ok(());
+            }
+
             line = read_line_bounded(&mut reader, &mut buffer) => {
                 let Some(line) = line? else {
                     return Ok(());
                 };
+
+                last_request = tokio::time::Instant::now();
 
                 if line.trim().is_empty() {
                     continue;
@@ -264,7 +578,7 @@ async fn session(stream: TcpStream, server: &Server, session: &mut Session) -> s
                 let reply = handle_request(&line, session, server, &mut work).await;
 
                 if let Some(reply) = reply {
-                    write_line(&mut writer, &reply).await?;
+                    write_line(&mut writer, &reply, write_timeout).await?;
                 }
 
                 if session.closing {
@@ -298,7 +612,8 @@ async fn session(stream: TcpStream, server: &Server, session: &mut Session) -> s
                         );
 
                         let notification = Notification::job(job);
-                        write_line(&mut writer, &serde_json::to_string(&notification)?).await?;
+                        write_line(&mut writer, &serde_json::to_string(&notification)?, write_timeout)
+                            .await?;
                     }
                     Err(error) => {
                         tracing::error!(%error, "could not cut a job from the new template");
@@ -459,7 +774,7 @@ fn login(
 async fn submit(request: Request, id: Value, session: &mut Session, server: &Server) -> String {
     let params: SubmitParams = match serde_json::from_value(request.params) {
         Ok(params) => params,
-        Err(_) => return malformed(id, session),
+        Err(_) => return malformed(id, server, session),
     };
 
     if !session.logged_in || params.id != session.id {
@@ -470,7 +785,7 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
         if algo != ALGORITHM {
             let algo = printable(algo);
             tracing::warn!(%algo, "a miner submitted a share for another algorithm");
-            session.bad_share();
+            note_bad_share(server, session);
             return error_reply(id, "Unauthenticated");
         }
     }
@@ -479,7 +794,7 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
         decode_array::<MINER_NONCE_LEN>(&params.nonce),
         decode_array::<32>(&params.result),
     ) else {
-        return malformed(id, session);
+        return malformed(id, server, session);
     };
 
     let job_id = printable(&params.job_id);
@@ -494,7 +809,7 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
 
     let claim = match claim {
         Ok(claim) => claim,
-        Err(error) => return rejected(id, session, &job_id, error),
+        Err(error) => return rejected(id, server, session, &job_id, error),
     };
 
     let computed = match server
@@ -512,10 +827,11 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
 
     let share = match claim.judge(&computed) {
         Ok(share) => share,
-        Err(error) => return rejected(id, session, &job_id, error),
+        Err(error) => return rejected(id, server, session, &job_id, error),
     };
 
     session.bad_shares = 0;
+    server.peers.record_good_share(session.addr);
 
     let Share::Block(block) = share else {
         tracing::info!(miner = %session.label, %job_id, "share accepted");
@@ -591,7 +907,13 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
 /// operator.
 ///
 /// A bad share counts toward closing the connection.
-fn rejected(id: Value, session: &mut Session, job_id: &str, error: ShareError) -> String {
+fn rejected(
+    id: Value,
+    server: &Server,
+    session: &mut Session,
+    job_id: &str,
+    error: ShareError,
+) -> String {
     tracing::info!(
         miner = %session.label,
         %job_id,
@@ -600,17 +922,28 @@ fn rejected(id: Value, session: &mut Session, job_id: &str, error: ShareError) -
     );
 
     if error.is_bad() {
-        session.bad_share();
+        note_bad_share(server, session);
     }
 
     error_reply(id, &error.to_string())
 }
 
 /// Answers a share whose fields cannot be read, which counts as a bad share.
-fn malformed(id: Value, session: &mut Session) -> String {
-    session.bad_share();
+fn malformed(id: Value, server: &Server, session: &mut Session) -> String {
+    note_bad_share(server, session);
 
     error_reply(id, "Malformed share")
+}
+
+/// Counts a bad share against the connection and its source address, closing
+/// the connection if either passes its threshold.
+fn note_bad_share(server: &Server, session: &mut Session) {
+    session.bad_share();
+
+    if server.peers.record_bad_share(session.addr, Instant::now()) {
+        tracing::warn!(addr = %session.addr, "banning an address for bad shares");
+        session.closing = true;
+    }
 }
 
 /// Answers a `keepalived`.
@@ -655,10 +988,25 @@ pub fn decode_array<const N: usize>(hex: &str) -> Option<[u8; N]> {
     Some(bytes)
 }
 
-/// Writes one newline-terminated message.
-async fn write_line<W: AsyncWriteExt + Unpin>(writer: &mut W, line: &str) -> std::io::Result<()> {
-    writer.write_all(line.as_bytes()).await?;
-    writer.write_all(b"\n").await?;
-
-    writer.flush().await
+/// Writes one newline-terminated message, within `timeout`.
+///
+/// A miner that stops reading backs this write up; the timeout ends it rather
+/// than letting the connection be held open for good.
+async fn write_line<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    line: &str,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    tokio::time::timeout(timeout, async {
+        writer.write_all(line.as_bytes()).await?;
+        writer.write_all(b"\n").await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "writing to the miner timed out",
+        )
+    })?
 }
