@@ -21,12 +21,14 @@ use crate::job::header::{self, HeaderPrefix, EXTRA_NONCE_LEN};
 use crate::job::{share_target, JobStore, Work};
 use crate::node::template::{self, BlockTemplate};
 use crate::node::{NodeClient, NodeError, ProposalOutcome};
+use crate::pow::Verifier;
 use crate::stratum::Server;
 
 pub mod config;
 pub mod error;
 pub mod job;
 pub mod node;
+pub mod pow;
 pub mod stratum;
 
 #[cfg(test)]
@@ -39,8 +41,24 @@ mod tests;
 /// process supervisor restarts a bridge that can no longer do its job. A node
 /// that is starting, unreachable or still syncing is waited for, not an error.
 pub async fn run(config: Config) -> Result<(), BridgeError> {
+    // A bridge that cannot recompute a share's proof of work would have to take
+    // the miner's word for it, so the RandomX library is checked first.
+    let verifier = Verifier::start()?;
     let node = Arc::new(NodeClient::new(&config.node)?);
-    let store = Arc::new(Mutex::new(JobStore::new(config.stratum.keep_jobs)));
+
+    let (keep_jobs, per_connection) = config.stratum.job_limits();
+
+    if keep_jobs != config.stratum.keep_jobs {
+        tracing::warn!(
+            "keep_jobs = {} must be larger than max_connections = {}, with room for {per_connection} \
+             jobs per connection: keeping {keep_jobs}. Set keep_jobs = {keep_jobs} or more in the \
+             config file",
+            config.stratum.keep_jobs,
+            config.stratum.max_connections,
+        );
+    }
+
+    let store = Arc::new(Mutex::new(JobStore::new(keep_jobs, per_connection)));
     let (work_tx, work_rx) = watch::channel(None);
 
     let listen_addr = config.stratum.listen_addr;
@@ -70,6 +88,7 @@ pub async fn run(config: Config) -> Result<(), BridgeError> {
         work_rx,
         node.clone(),
         config.stratum.clone(),
+        verifier.clone(),
     ));
 
     let templates = tokio::spawn(template_task(
@@ -79,6 +98,7 @@ pub async fn run(config: Config) -> Result<(), BridgeError> {
         config.stratum.clone(),
         work_tx,
         store,
+        verifier,
     ));
 
     tokio::select! {
@@ -247,8 +267,10 @@ async fn template_task(
     stratum: StratumConfig,
     work_tx: watch::Sender<Option<Arc<Work>>>,
     store: Arc<Mutex<JobStore>>,
+    verifier: Verifier,
 ) {
     let mut seeds: HashMap<u32, [u8; 32]> = HashMap::new();
+    let mut prepared: Option<[u8; 32]> = None;
     let mut long_poll_id: Option<String> = None;
     let mut previous_tip: Option<[u8; 32]> = None;
     let mut generation: u64 = 0;
@@ -313,6 +335,14 @@ async fn template_task(
         {
             Ok(work) => {
                 generation += 1;
+
+                // The share check's machine is built as soon as the key
+                // changes, so the first share on new work does not wait for a
+                // cache.
+                if prepared != Some(work.seed_hash) {
+                    verifier.prepare(work.seed_hash);
+                    prepared = Some(work.seed_hash);
+                }
 
                 let tip = work.template.previous_block_hash.internal_order();
                 let tip_changed = previous_tip.is_some_and(|previous| previous != tip);

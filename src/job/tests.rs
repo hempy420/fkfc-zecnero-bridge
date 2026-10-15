@@ -18,6 +18,20 @@ fn losing_hash() -> [u8; 32] {
     hash
 }
 
+/// The session identifier of the connection most tests issue jobs to.
+const OWNER: &str = "0000000000000001";
+
+/// Claims a share and judges it as if the hash the bridge recomputed were the
+/// one the miner sent.
+fn accept(
+    store: &mut JobStore,
+    job_id: &str,
+    nonce: [u8; MINER_NONCE_LEN],
+    result: [u8; 32],
+) -> Result<Share, ShareError> {
+    store.claim(OWNER, job_id, nonce, result)?.judge(&result)
+}
+
 /// Work over the template fixture, at the given generation.
 fn work(generation: u64) -> Arc<Work> {
     let template = template();
@@ -39,11 +53,11 @@ fn prefix(work: &Work, tag: u8) -> HeaderPrefix {
 
 #[test]
 fn a_winning_share_becomes_a_block() {
-    let mut store = JobStore::new(8);
+    let mut store = JobStore::new(8, 8);
     let work = work(1);
-    let job_id = store.insert(work.clone(), prefix(&work, 0xaa));
+    let job_id = store.insert(OWNER, work.clone(), prefix(&work, 0xaa));
 
-    let Ok(Share::Block(block)) = store.accept(&job_id, [1, 0, 0, 0], WINNING_HASH) else {
+    let Ok(Share::Block(block)) = accept(&mut store, &job_id, [1, 0, 0, 0], WINNING_HASH) else {
         panic!("a zero hash meets every target");
     };
 
@@ -64,14 +78,14 @@ fn a_winning_share_becomes_a_block() {
 
 #[test]
 fn a_share_below_the_network_target_but_above_the_share_target_is_not_submitted() {
-    let mut store = JobStore::new(8);
+    let mut store = JobStore::new(8, 8);
     let mut work = (*work(1)).clone();
 
     // An easier share target, as `share_difficulty` gives.
     work.share_target = work.network_target << 4usize;
     let work = Arc::new(work);
 
-    let job_id = store.insert(work.clone(), prefix(&work, 0xbb));
+    let job_id = store.insert(OWNER, work.clone(), prefix(&work, 0xbb));
 
     // A hash between the two targets.
     let mut hash = [0u8; 32];
@@ -80,100 +94,101 @@ fn a_share_below_the_network_target_but_above_the_share_target_is_not_submitted(
     assert!(!target::hash_meets_target(&hash, work.network_target));
 
     assert_eq!(
-        store.accept(&job_id, [2, 0, 0, 0], hash),
+        accept(&mut store, &job_id, [2, 0, 0, 0], hash),
         Ok(Share::ShareOnly)
     );
 }
 
 #[test]
 fn a_share_above_the_job_target_is_rejected() {
-    let mut store = JobStore::new(8);
+    let mut store = JobStore::new(8, 8);
     let work = work(1);
-    let job_id = store.insert(work.clone(), prefix(&work, 0xcc));
+    let job_id = store.insert(OWNER, work.clone(), prefix(&work, 0xcc));
 
     assert_eq!(
-        store.accept(&job_id, [3, 0, 0, 0], losing_hash()),
+        accept(&mut store, &job_id, [3, 0, 0, 0], losing_hash()),
         Err(ShareError::LowDifficulty)
     );
 }
 
 #[test]
 fn a_share_for_a_job_the_bridge_never_issued_is_rejected() {
-    let mut store = JobStore::new(8);
+    let mut store = JobStore::new(8, 8);
     let work = work(1);
-    store.insert(work.clone(), prefix(&work, 0xdd));
+    store.insert(OWNER, work.clone(), prefix(&work, 0xdd));
 
     assert_eq!(
-        store.accept("not a job", [0, 0, 0, 0], WINNING_HASH),
+        accept(&mut store, "not a job", [0, 0, 0, 0], WINNING_HASH),
         Err(ShareError::UnknownJob)
     );
 }
 
 #[test]
 fn the_same_nonce_is_only_accepted_once_for_a_job() {
-    let mut store = JobStore::new(8);
+    let mut store = JobStore::new(8, 8);
     let work = work(1);
-    let job_id = store.insert(work.clone(), prefix(&work, 0xee));
+    let job_id = store.insert(OWNER, work.clone(), prefix(&work, 0xee));
 
-    assert!(store.accept(&job_id, [4, 0, 0, 0], WINNING_HASH).is_ok());
+    assert!(accept(&mut store, &job_id, [4, 0, 0, 0], WINNING_HASH).is_ok());
     assert_eq!(
-        store.accept(&job_id, [4, 0, 0, 0], WINNING_HASH),
+        accept(&mut store, &job_id, [4, 0, 0, 0], WINNING_HASH),
         Err(ShareError::DuplicateShare)
     );
 
     // A different nonce for the same job is still fine, and the same nonce for
     // a different job is a different search.
-    assert!(store.accept(&job_id, [5, 0, 0, 0], WINNING_HASH).is_ok());
+    assert!(accept(&mut store, &job_id, [5, 0, 0, 0], WINNING_HASH).is_ok());
 
-    let other = store.insert(work.clone(), prefix(&work, 0xef));
-    assert!(store.accept(&other, [4, 0, 0, 0], WINNING_HASH).is_ok());
+    let other = store.insert(OWNER, work.clone(), prefix(&work, 0xef));
+    assert!(accept(&mut store, &other, [4, 0, 0, 0], WINNING_HASH).is_ok());
 }
 
 #[test]
 fn work_for_a_superseded_tip_is_refused() {
-    let mut store = JobStore::new(8);
+    let mut store = JobStore::new(8, 8);
 
     let old = work(1);
-    let old_job = store.insert(old.clone(), prefix(&old, 0x01));
+    let old_job = store.insert(OWNER, old.clone(), prefix(&old, 0x01));
 
     let new = work(2);
-    let new_job = store.insert(new.clone(), prefix(&new, 0x02));
+    let new_job = store.insert(OWNER, new.clone(), prefix(&new, 0x02));
 
     store.retire_before(2);
 
     // The old job is still known, so the miner is told its work was late
     // rather than that the job never existed.
     assert_eq!(
-        store.accept(&old_job, [0, 0, 0, 0], WINNING_HASH),
+        accept(&mut store, &old_job, [0, 0, 0, 0], WINNING_HASH),
         Err(ShareError::StaleJob)
     );
-    assert!(store.accept(&new_job, [0, 0, 0, 0], WINNING_HASH).is_ok());
+    assert!(accept(&mut store, &new_job, [0, 0, 0, 0], WINNING_HASH).is_ok());
 }
 
 #[test]
 fn only_the_most_recent_jobs_are_kept() {
-    let mut store = JobStore::new(2);
+    let mut store = JobStore::new(2, 2);
     let work = work(1);
 
-    let first = store.insert(work.clone(), prefix(&work, 0x01));
-    let second = store.insert(work.clone(), prefix(&work, 0x02));
-    let third = store.insert(work.clone(), prefix(&work, 0x03));
+    let first = store.insert(OWNER, work.clone(), prefix(&work, 0x01));
+    let second = store.insert(OWNER, work.clone(), prefix(&work, 0x02));
+    let third = store.insert(OWNER, work.clone(), prefix(&work, 0x03));
 
+    // The dropped job was real work, so the miner is told it was late.
     assert_eq!(
-        store.accept(&first, [0, 0, 0, 0], WINNING_HASH),
-        Err(ShareError::UnknownJob)
+        accept(&mut store, &first, [0, 0, 0, 0], WINNING_HASH),
+        Err(ShareError::StaleJob)
     );
-    assert!(store.accept(&second, [0, 0, 0, 0], WINNING_HASH).is_ok());
-    assert!(store.accept(&third, [0, 0, 0, 0], WINNING_HASH).is_ok());
+    assert!(accept(&mut store, &second, [0, 0, 0, 0], WINNING_HASH).is_ok());
+    assert!(accept(&mut store, &third, [0, 0, 0, 0], WINNING_HASH).is_ok());
 }
 
 #[test]
 fn job_identifiers_are_not_reused() {
-    let mut store = JobStore::new(4);
+    let mut store = JobStore::new(4, 4);
     let work = work(1);
 
     let ids: Vec<String> = (0..16)
-        .map(|_| store.insert(work.clone(), prefix(&work, 0x01)))
+        .map(|_| store.insert(OWNER, work.clone(), prefix(&work, 0x01)))
         .collect();
 
     let unique: std::collections::HashSet<&String> = ids.iter().collect();
@@ -209,4 +224,147 @@ fn the_job_target_carries_the_share_difficulty_a_miner_displays() {
         assert_eq!(job_target, u64::MAX / difficulty);
         assert_eq!(u64::MAX / job_target, difficulty);
     }
+}
+
+#[test]
+fn a_share_whose_hash_is_not_the_recomputed_one_is_invalid() {
+    let mut store = JobStore::new(8, 8);
+    let work = work(1);
+    let job_id = store.insert(OWNER, work.clone(), prefix(&work, 0x01));
+
+    // A zero hash passes every check that needs no hashing, and is then
+    // compared with what the bridge recomputed for that nonce.
+    let claim = store
+        .claim(OWNER, &job_id, [1, 0, 0, 0], WINNING_HASH)
+        .unwrap();
+    assert_eq!(&claim.pow_input[108..112], [1, 0, 0, 0]);
+
+    assert_eq!(claim.judge(&losing_hash()), Err(ShareError::InvalidShare));
+    assert_eq!(ShareError::InvalidShare.to_string(), "Invalid share");
+
+    // The nonce was used up: sending the same claim again is a duplicate.
+    assert_eq!(
+        store
+            .claim(OWNER, &job_id, [1, 0, 0, 0], WINNING_HASH)
+            .unwrap_err(),
+        ShareError::DuplicateShare
+    );
+}
+
+#[test]
+fn the_recomputed_hash_decides_both_targets() {
+    let mut store = JobStore::new(8, 8);
+    let mut work = (*work(1)).clone();
+    work.share_target = work.network_target << 4usize;
+    let work = Arc::new(work);
+    let job_id = store.insert(OWNER, work.clone(), prefix(&work, 0x02));
+
+    // A hash between the two targets, sent and recomputed alike: a share.
+    let mut between = [0u8; 32];
+    between[29] = 0x40;
+    let claim = store.claim(OWNER, &job_id, [2, 0, 0, 0], between).unwrap();
+    assert_eq!(claim.judge(&between), Ok(Share::ShareOnly));
+
+    // The same, under the network target: a block from this work's
+    // generation.
+    let claim = store
+        .claim(OWNER, &job_id, [3, 0, 0, 0], WINNING_HASH)
+        .unwrap();
+    let Ok(Share::Block(block)) = claim.judge(&WINNING_HASH) else {
+        panic!("a recomputed zero hash meets every target");
+    };
+    assert_eq!(block.generation, 1);
+    assert_eq!(&hex::decode(&block.hex).unwrap()[108..112], [3, 0, 0, 0]);
+}
+
+#[test]
+fn one_connection_s_jobs_never_push_out_another_s() {
+    let mut store = JobStore::new(64, 2);
+    let work = work(1);
+    let (busy, other) = ("00000000000000aa", "00000000000000bb");
+
+    let theirs = store.insert(other, work.clone(), prefix(&work, 0x0b));
+
+    // Forty jobs for one connection, as forty logins each issuing one would
+    // give: it keeps its own two newest, and nothing of the other's goes.
+    let mine: Vec<String> = (0..40)
+        .map(|_| store.insert(busy, work.clone(), prefix(&work, 0x0a)))
+        .collect();
+    assert_eq!(store.held_by(busy), 2);
+    assert_eq!(store.held_by(other), 1);
+
+    let claim = store
+        .claim(other, &theirs, [1, 0, 0, 0], WINNING_HASH)
+        .unwrap();
+    assert!(claim.judge(&WINNING_HASH).is_ok());
+
+    // The busy connection's dropped jobs are late work, its newest still good.
+    assert_eq!(
+        store
+            .claim(busy, &mine[0], [1, 0, 0, 0], WINNING_HASH)
+            .unwrap_err(),
+        ShareError::StaleJob
+    );
+    assert!(store
+        .claim(busy, &mine[39], [1, 0, 0, 0], WINNING_HASH)
+        .is_ok());
+}
+
+#[test]
+fn another_connection_s_job_is_not_one_of_this_connection_s() {
+    let mut store = JobStore::new(8, 4);
+    let work = work(1);
+    let job_id = store.insert("00000000000000aa", work.clone(), prefix(&work, 0x01));
+
+    assert_eq!(
+        store
+            .claim("00000000000000bb", &job_id, [1, 0, 0, 0], WINNING_HASH)
+            .unwrap_err(),
+        ShareError::UnknownJob
+    );
+
+    // And its nonce was not used up by the attempt.
+    assert!(store
+        .claim("00000000000000aa", &job_id, [1, 0, 0, 0], WINNING_HASH)
+        .is_ok());
+}
+
+#[test]
+fn an_identifier_the_store_never_issued_is_an_invalid_job_id() {
+    let mut store = JobStore::new(8, 4);
+    let work = work(1);
+    store.insert(OWNER, work.clone(), prefix(&work, 0x01));
+
+    // Issued: 1. A later number, another width, and upper case were never
+    // handed out.
+    for job_id in [
+        "0000000000000002",
+        "1",
+        "000000000000000A",
+        "00000000000000001",
+    ] {
+        assert_eq!(
+            store
+                .claim(OWNER, job_id, [1, 0, 0, 0], WINNING_HASH)
+                .unwrap_err(),
+            ShareError::UnknownJob,
+            "{job_id}"
+        );
+    }
+}
+
+#[test]
+fn retired_jobs_and_a_closed_connection_s_jobs_are_dropped() {
+    let mut store = JobStore::new(8, 4);
+    let (old, new) = (work(1), work(2));
+    store.insert(OWNER, old.clone(), prefix(&old, 0x01));
+    store.insert(OWNER, new.clone(), prefix(&new, 0x02));
+    store.insert("00000000000000bb", new.clone(), prefix(&new, 0x03));
+
+    store.retire_before(2);
+    assert_eq!(store.held_by(OWNER), 1);
+
+    store.remove_owner(OWNER);
+    assert_eq!(store.held_by(OWNER), 0);
+    assert_eq!(store.held_by("00000000000000bb"), 1);
 }

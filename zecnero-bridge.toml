@@ -52,8 +52,9 @@ retry_interval_secs = 5
 # 0.0.0.0:3333 for miners on other machines on your network.
 listen_addr = "127.0.0.1:3333"
 
-# How many recent jobs to keep, across every connection.
-keep_jobs = 32
+# How many recent jobs to keep, across every connection. Each connection
+# holds an equal part, at least 2. Must be larger than max_connections.
+keep_jobs = 64
 
 # How many miners may be connected at once.
 max_connections = 32

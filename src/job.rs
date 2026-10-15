@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use self::header::{HeaderPrefix, MINER_NONCE_LEN};
+use self::header::{HeaderPrefix, MINER_NONCE_LEN, POW_INPUT_LEN};
 use self::u256::U256;
 use crate::node::template::BlockTemplate;
 
@@ -58,6 +58,11 @@ pub struct BlockSubmission {
     /// The height of the block.
     pub height: u32,
 
+    /// The generation of the work the block was cut from
+    /// ([`Work::generation`]), so that the node is given at most one block per
+    /// template.
+    pub generation: u64,
+
     /// The block identifier of specification section 5.6, for logging.
     pub block_hash: [u8; 32],
 
@@ -81,11 +86,12 @@ impl BlockSubmission {
 /// section 6, which a miner shows to its operator.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
 pub enum ShareError {
-    /// The job is not one this bridge issued, or it has been evicted.
+    /// The job is not one this bridge issued to this connection.
     #[error("Invalid job id")]
     UnknownJob,
 
-    /// The job was issued for a tip that has since been replaced.
+    /// The job was issued for a tip that has since been replaced, or was
+    /// dropped to make room for the connection's newer jobs.
     #[error("Job not found")]
     StaleJob,
 
@@ -96,16 +102,35 @@ pub enum ShareError {
     /// The hash does not meet the job's target.
     #[error("Low difficulty share")]
     LowDifficulty,
+
+    /// The RandomX hash the bridge recomputed is not the one the miner sent.
+    #[error("Invalid share")]
+    InvalidShare,
+}
+
+impl ShareError {
+    /// Whether the share is bad: its proof of work is wrong. Bad shares in a
+    /// row close a connection. A late or repeated share, and one below the
+    /// target, does not count.
+    pub fn is_bad(self) -> bool {
+        matches!(self, Self::InvalidShare)
+    }
 }
 
 /// The jobs the bridge has issued recently, across every connection.
+///
+/// Each connection holds at most `per_connection` of them: its new job drops
+/// its own oldest, so no connection can push another's work out of the store.
 #[derive(Debug)]
 pub struct JobStore {
     /// Issued jobs, oldest first.
     jobs: VecDeque<Job>,
 
-    /// How many jobs to keep.
+    /// How many jobs to keep in all.
     keep: usize,
+
+    /// How many jobs to keep for one connection.
+    per_connection: usize,
 
     /// Jobs from generations below this one are worthless.
     stale_before: u64,
@@ -120,6 +145,9 @@ struct Job {
     /// The identifier the miner echoes back.
     id: String,
 
+    /// The session identifier of the connection the job was issued to.
+    owner: String,
+
     /// The work the job was cut from.
     work: Arc<Work>,
 
@@ -132,23 +160,38 @@ struct Job {
 }
 
 impl JobStore {
-    /// A store that keeps the most recent `keep` jobs.
-    pub fn new(keep: usize) -> Self {
+    /// A store that keeps the most recent `keep` jobs, and at most
+    /// `per_connection` of them for one connection
+    /// ([`StratumConfig::job_limits`](crate::config::StratumConfig::job_limits)).
+    pub fn new(keep: usize, per_connection: usize) -> Self {
         Self {
             jobs: VecDeque::new(),
             keep: keep.max(1),
+            per_connection: per_connection.max(1),
             stale_before: 0,
             next_id: 0,
         }
     }
 
-    /// Records a job and returns the identifier to send the miner.
-    pub fn insert(&mut self, work: Arc<Work>, prefix: HeaderPrefix) -> String {
+    /// Records a job issued to the connection `owner` and returns the
+    /// identifier to send the miner.
+    ///
+    /// A connection that already holds `per_connection` jobs loses its own
+    /// oldest. With the limits of `job_limits` and every closed connection's
+    /// jobs dropped, the overall limit is never what removes a job.
+    pub fn insert(&mut self, owner: &str, work: Arc<Work>, prefix: HeaderPrefix) -> String {
         self.next_id += 1;
         let id = format!("{:016x}", self.next_id);
 
+        if self.jobs.iter().filter(|job| job.owner == owner).count() >= self.per_connection {
+            if let Some(oldest) = self.jobs.iter().position(|job| job.owner == owner) {
+                self.jobs.remove(oldest);
+            }
+        }
+
         self.jobs.push_back(Job {
             id: id.clone(),
+            owner: owner.to_string(),
             work,
             prefix,
             submitted: HashSet::new(),
@@ -161,32 +204,69 @@ impl JobStore {
         id
     }
 
-    /// Marks every job below `generation` worthless, after a tip change.
+    /// Marks every job below `generation` worthless, after a tip change, and
+    /// drops them.
     ///
-    /// The jobs stay in the store so that a share for one is answered
-    /// `Job not found` rather than `Invalid job id`, which tells the operator
+    /// A share for a dropped job is still answered `Job not found` rather than
+    /// `Invalid job id` (see [`JobStore::claim`]), which tells the operator
     /// that the work was real but late.
     pub fn retire_before(&mut self, generation: u64) {
         self.stale_before = generation;
+        self.jobs.retain(|job| job.work.generation >= generation);
     }
 
-    /// Checks a share and, if it is a block, assembles it.
+    /// Drops the jobs of a connection that has closed.
+    pub fn remove_owner(&mut self, owner: &str) {
+        self.jobs.retain(|job| job.owner != owner);
+    }
+
+    /// The jobs the connection `owner` holds.
+    pub fn held_by(&self, owner: &str) -> usize {
+        self.jobs.iter().filter(|job| job.owner == owner).count()
+    }
+
+    /// Whether `job_id` is an identifier this store issued, whether or not it
+    /// still holds the job.
+    fn issued(&self, job_id: &str) -> bool {
+        job_id.len() == 16
+            && job_id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            && u64::from_str_radix(job_id, 16).is_ok_and(|id| (1..=self.next_id).contains(&id))
+    }
+
+    /// Checks a share against its job before any hashing, and records its
+    /// nonce.
     ///
-    /// The result is owned, so the caller can release the store's lock before
-    /// submitting to the node.
-    pub fn accept(
+    /// `result` is the RandomX hash the miner says meets the target. It is
+    /// not taken on the miner's word: this passes only what costs nothing to
+    /// check, and [`Claim::judge`] compares it with the hash the bridge
+    /// recomputes. `owner` is the connection the share comes from: another
+    /// connection's job is not one of its own.
+    ///
+    /// The claim is owned, so the caller can release the store's lock before
+    /// hashing.
+    pub fn claim(
         &mut self,
+        owner: &str,
         job_id: &str,
         nonce: [u8; MINER_NONCE_LEN],
         result: [u8; 32],
-    ) -> Result<Share, ShareError> {
+    ) -> Result<Claim, ShareError> {
         let stale_before = self.stale_before;
+        let issued = self.issued(job_id);
 
-        let job = self
-            .jobs
-            .iter_mut()
-            .find(|job| job.id == job_id)
-            .ok_or(ShareError::UnknownJob)?;
+        let Some(job) = self.jobs.iter_mut().find(|job| job.id == job_id) else {
+            return Err(if issued {
+                ShareError::StaleJob
+            } else {
+                ShareError::UnknownJob
+            });
+        };
+
+        if job.owner != owner {
+            return Err(ShareError::UnknownJob);
+        }
 
         if job.work.generation < stale_before {
             return Err(ShareError::StaleJob);
@@ -196,20 +276,62 @@ impl JobStore {
             return Err(ShareError::DuplicateShare);
         }
 
+        // The miner's own hash first: a share that does not even claim the
+        // target costs no hash.
         if !target::hash_meets_target(&result, job.work.share_target) {
             return Err(ShareError::LowDifficulty);
         }
 
-        if !target::hash_meets_target(&result, job.work.network_target) {
+        Ok(Claim {
+            work: job.work.clone(),
+            pow_input: job.prefix.with_miner_nonce(nonce),
+            result,
+        })
+    }
+}
+
+/// A share that passed every check that needs no hashing, waiting for its
+/// proof of work.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Claim {
+    /// The work the share's job was cut from.
+    pub work: Arc<Work>,
+
+    /// The proof-of-work input the miner hashed: its job's prefix with the
+    /// share's nonce.
+    pub pow_input: [u8; POW_INPUT_LEN],
+
+    /// The RandomX hash the miner says meets the target.
+    result: [u8; 32],
+}
+
+impl Claim {
+    /// Judges the share by the RandomX hash the bridge recomputed for it
+    /// (`computed`) and, if it is a block, assembles it.
+    ///
+    /// The miner's `result` must be that hash. Both targets are then compared
+    /// with the recomputed hash.
+    pub fn judge(self, computed: &[u8; 32]) -> Result<Share, ShareError> {
+        if *computed != self.result {
+            return Err(ShareError::InvalidShare);
+        }
+
+        if !target::hash_meets_target(computed, self.work.share_target) {
+            return Err(ShareError::LowDifficulty);
+        }
+
+        if !target::hash_meets_target(computed, self.work.network_target) {
             return Ok(Share::ShareOnly);
         }
 
-        let pow_input = job.prefix.with_miner_nonce(nonce);
-
         Ok(Share::Block(Box::new(BlockSubmission {
-            height: job.work.template.height,
-            block_hash: header::block_hash(&pow_input),
-            hex: hex::encode(header::serialize_block(&pow_input, &job.work.template)),
+            height: self.work.template.height,
+            generation: self.work.generation,
+            block_hash: header::block_hash(&self.pow_input),
+            hex: hex::encode(header::serialize_block(
+                &self.pow_input,
+                &self.work.template,
+            )),
         })))
     }
 }
@@ -224,7 +346,7 @@ impl JobStore {
 /// a miner show progress on a chain whose real difficulty is high, and a share
 /// difficulty harder than the network's must not make a block harder to find.
 /// Either way it never lets a block through that the network target would
-/// not: [`JobStore::accept`] checks both.
+/// not: [`Claim::judge`] checks both.
 pub fn share_target(network_target: U256, difficulty: Option<u64>) -> U256 {
     match difficulty {
         Some(difficulty) if difficulty > 0 => {

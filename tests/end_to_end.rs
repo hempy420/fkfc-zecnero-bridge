@@ -14,7 +14,10 @@ use tokio::net::{TcpListener, TcpStream};
 
 use zecnero_bridge::config::{Config, MiningConfig, Network, NodeConfig, StratumConfig};
 use zecnero_bridge::error::{BridgeError, EXIT_SYNCING, EXIT_UNREACHABLE};
+use zecnero_bridge::job::target::{hash_meets_target, regtest_pow_limit};
+use zecnero_bridge::job::u256::U256;
 use zecnero_bridge::node::{NodeClient, TESTNET_GENESIS_HASH};
+use zecnero_bridge::pow::{build_cache, build_vm};
 
 /// The template fixture, the same one the unit tests use.
 const TEMPLATE_JSON: &str = include_str!("data/template.json");
@@ -23,7 +26,8 @@ const TEMPLATE_JSON: &str = include_str!("data/template.json");
 const SEED_BLOCK_HASH_DISPLAY: &str =
     "00000000000000000123456789abcdef0123456789abcdef0123456789abcdef";
 
-/// A hash that meets any target: zero as a little-endian integer.
+/// A hash that meets any target: zero as a little-endian integer. No RandomX
+/// hash is zero, so the bridge refuses it as a claim it cannot reproduce.
 const WINNING_RESULT: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// A hash that meets no target a Zecnero chain can have.
@@ -34,7 +38,7 @@ type Submitted = Arc<Mutex<Vec<String>>>;
 
 #[tokio::test]
 async fn a_miner_logs_in_hashes_and_the_bridge_submits_the_block() {
-    let (node_addr, submitted) = mock_node().await;
+    let (node_addr, submitted) = regtest_node(MockNodeOptions::default()).await;
     let stratum_addr = bridge(node_addr).await;
 
     let mut miner = Miner::connect(stratum_addr).await;
@@ -43,7 +47,6 @@ async fn a_miner_logs_in_hashes_and_the_bridge_submits_the_block() {
     // The job is the one of `docs/plans/bridge-miner-contract.md` section 3.
     assert_eq!(job["algo"], "rx/zecnero");
     assert_eq!(job["height"], 4161);
-    assert_eq!(job["target"], "0000000000100000");
 
     let blob = job["blob"].as_str().unwrap().to_string();
     assert_eq!(blob.len(), 280, "the blob is 140 bytes");
@@ -73,10 +76,12 @@ async fn a_miner_logs_in_hashes_and_the_bridge_submits_the_block() {
         "a losing share must not reach the node",
     );
 
-    // A share that meets it is accepted, and the node gets the block.
-    let reply = miner.submit(&job_id, "01000000", WINNING_RESULT).await;
+    // A share whose RandomX hash meets it is accepted, and the node gets the
+    // block.
+    let (nonce, hash) = mine(&job, regtest_block);
+    let reply = miner.submit(&job_id, &nonce, &hex::encode(hash)).await;
 
-    assert_eq!(reply["result"]["status"], "OK");
+    assert_eq!(reply["result"]["status"], "OK", "{reply}");
     assert!(reply["error"].is_null());
 
     let block = wait_for_a_block(&submitted).await;
@@ -85,7 +90,7 @@ async fn a_miner_logs_in_hashes_and_the_bridge_submits_the_block() {
     // and the bridge's extra nonce untouched, then the empty solution and the
     // template's own transactions.
     assert_eq!(&block[..216], &blob[..216], "the header before the nonce");
-    assert_eq!(&block[216..224], "01000000", "the miner's nonce at 108");
+    assert_eq!(&block[216..224], nonce, "the miner's nonce at 108");
     assert_eq!(&block[224..280], &blob[224..280], "the extra nonce");
     assert_eq!(&block[280..282], "00", "an empty solution");
     assert_eq!(&block[282..284], "03", "three transactions");
@@ -96,11 +101,73 @@ async fn a_miner_logs_in_hashes_and_the_bridge_submits_the_block() {
 }
 
 #[tokio::test]
+async fn a_claimed_hash_the_bridge_cannot_reproduce_is_refused_and_never_submitted() {
+    let (node_addr, submitted) = mock_node().await;
+    let stratum_addr = bridge(node_addr).await;
+
+    let mut miner = Miner::connect(stratum_addr).await;
+    let job = miner.login().await;
+    assert_eq!(job["target"], "0000000000100000");
+
+    // A zero hash meets every target, so every check that needs no hashing
+    // passes. It is not the RandomX hash of the job's blob with any of these
+    // nonces: each share is refused, the fifth bad one in a row closes the
+    // connection, and nothing reaches the node.
+    let job_id = job["job_id"].as_str().unwrap().to_string();
+
+    for nonce in ["01000000", "02000000", "03000000", "04000000", "05000000"] {
+        let reply = miner.submit(&job_id, nonce, WINNING_RESULT).await;
+        assert_eq!(reply["error"]["message"], "Invalid share");
+    }
+
+    assert!(
+        miner.closed().await,
+        "the fifth bad share in a row closes the connection",
+    );
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        submitted.lock().unwrap().is_empty(),
+        "a hash the bridge did not reproduce must not reach the node",
+    );
+}
+
+#[tokio::test]
+async fn a_second_block_from_one_template_is_not_submitted() {
+    let (node_addr, submitted) = regtest_node(MockNodeOptions::default()).await;
+    let stratum_addr = bridge(node_addr).await;
+
+    let mut miner = Miner::connect(stratum_addr).await;
+    let job = miner.login().await;
+    let job_id = job["job_id"].as_str().unwrap().to_string();
+
+    // Two nonces whose hashes both meet Regtest's target: two blocks at the
+    // same height, from the same template.
+    let (first, first_hash) = mine(&job, regtest_block);
+    let (second, second_hash) = mine_from(&job, nonce_after(&first), regtest_block);
+
+    let reply = miner
+        .submit(&job_id, &first, &hex::encode(first_hash))
+        .await;
+    assert_eq!(reply["result"]["status"], "OK", "{reply}");
+    let reply = miner
+        .submit(&job_id, &second, &hex::encode(second_hash))
+        .await;
+    assert_eq!(reply["result"]["status"], "OK", "{reply}");
+
+    // Only the first went to the node.
+    let block = wait_for_a_block(&submitted).await;
+    assert_eq!(&block[216..224], first);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(submitted.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_share_difficulty_gives_shares_that_are_accepted_and_not_submitted() {
     // The fixture's network target is 2^236, which XMRig shows as difficulty
-    // 2^20. A share difficulty of 1000 is far easier.
+    // 2^20. A share difficulty of 16 is far easier, and takes about 16 hashes.
     let (node_addr, submitted) = mock_node().await;
-    let stratum_addr = bridge_with(node_addr, 3600, Some(1_000)).await;
+    let stratum_addr = bridge_with(node_addr, 3600, Some(16)).await;
 
     let mut miner = Miner::connect(stratum_addr).await;
     let job = miner.login().await;
@@ -113,19 +180,17 @@ async fn a_share_difficulty_gives_shares_that_are_accepted_and_not_submitted() {
             .try_into()
             .unwrap(),
     );
-    assert_eq!(target, u64::MAX / 1_000);
-    assert_eq!(u64::MAX / target, 1_000);
+    assert_eq!(target, u64::MAX / 16);
+    assert_eq!(u64::MAX / target, 16);
 
-    // A hash whose top 64 bits are 2^50: under the share target (about 2^54)
-    // and over the network target (2^44). A share, not a block.
-    let mut share_only = [0u8; 32];
-    share_only[24..].copy_from_slice(&(1u64 << 50).to_le_bytes());
+    // A hash under the share target and over the network target: a share, not
+    // a block.
+    let share_target = zecnero_bridge::job::share_target(U256::one() << 236usize, Some(16));
+    let (nonce, hash) = mine(&job, |hash| hash_meets_target(hash, share_target));
     let job_id = job["job_id"].as_str().unwrap().to_string();
 
-    let reply = miner
-        .submit(&job_id, "05000000", &hex::encode(share_only))
-        .await;
-    assert_eq!(reply["result"]["status"], "OK");
+    let reply = miner.submit(&job_id, &nonce, &hex::encode(hash)).await;
+    assert_eq!(reply["result"]["status"], "OK", "{reply}");
     assert!(reply["error"].is_null());
 
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -133,14 +198,6 @@ async fn a_share_difficulty_gives_shares_that_are_accepted_and_not_submitted() {
         submitted.lock().unwrap().is_empty(),
         "a share that is not a block must not reach the node",
     );
-
-    // A hash under the network target is a block, and is submitted.
-    let reply = miner.submit(&job_id, "06000000", WINNING_RESULT).await;
-    assert_eq!(reply["result"]["status"], "OK");
-
-    let block = wait_for_a_block(&submitted).await;
-    assert_eq!(&block[216..224], "06000000");
-    assert_eq!(submitted.lock().unwrap().len(), 1);
 
     // A hash over the share target is still refused.
     let reply = miner.submit(&job_id, "07000000", LOSING_RESULT).await;
@@ -196,7 +253,7 @@ async fn two_miners_are_given_different_extra_nonces_for_one_template() {
 
 #[tokio::test]
 async fn a_new_tip_pushes_a_job_and_retires_the_old_one() {
-    let (node_addr, submitted) = mock_node().await;
+    let (node_addr, submitted) = regtest_node(MockNodeOptions::default()).await;
     let stratum_addr = bridge_polling_every(node_addr, 1).await;
 
     let mut miner = Miner::connect(stratum_addr).await;
@@ -220,9 +277,10 @@ async fn a_new_tip_pushes_a_job_and_retires_the_old_one() {
 
     // The new job still wins blocks.
     let second_id = second["job_id"].as_str().unwrap().to_string();
-    let reply = miner.submit(&second_id, "01000000", WINNING_RESULT).await;
+    let (nonce, hash) = mine(&second, regtest_block);
+    let reply = miner.submit(&second_id, &nonce, &hex::encode(hash)).await;
 
-    assert_eq!(reply["result"]["status"], "OK");
+    assert_eq!(reply["result"]["status"], "OK", "{reply}");
     wait_for_a_block(&submitted).await;
 }
 
@@ -893,6 +951,22 @@ impl Miner {
         .await
     }
 
+    /// Whether the bridge has closed the connection, after any line it still
+    /// had to send.
+    async fn closed(&mut self) -> bool {
+        loop {
+            let mut line = String::new();
+
+            match tokio::time::timeout(Duration::from_secs(5), self.reader.read_line(&mut line))
+                .await
+            {
+                Ok(Ok(0)) => return true,
+                Ok(Ok(_)) => continue,
+                _ => return false,
+            }
+        }
+    }
+
     /// Sends a request and reads the reply, skipping any job notification.
     async fn call(&mut self, method: &str, params: Value) -> Value {
         self.next_id += 1;
@@ -921,6 +995,56 @@ impl Miner {
             }
         }
     }
+}
+
+/// Whether a hash meets Regtest's target, which about every other hash does.
+fn regtest_block(hash: &[u8; 32]) -> bool {
+    hash_meets_target(hash, regtest_pow_limit())
+}
+
+/// A nonce for `job` whose RandomX hash `wanted` takes, found the way a miner
+/// finds one: as `submit` sends it, with the hash the bridge recomputes for it.
+///
+/// The search starts above the small nonces the tests send by hand.
+fn mine(job: &Value, wanted: impl Fn(&[u8; 32]) -> bool) -> (String, [u8; 32]) {
+    mine_from(job, 1_000, wanted)
+}
+
+/// [`mine`], starting at `first`.
+fn mine_from(job: &Value, first: u32, wanted: impl Fn(&[u8; 32]) -> bool) -> (String, [u8; 32]) {
+    let key: [u8; 32] = hex::decode(job["seed_hash"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let mut input = hex::decode(job["blob"].as_str().unwrap()).unwrap();
+    let vm = build_vm(build_cache(&key).unwrap()).unwrap();
+
+    for nonce in first..first + 10_000 {
+        input[108..112].copy_from_slice(&nonce.to_le_bytes());
+        let hash = zecnero_bridge::pow::hash(&vm, &input).unwrap();
+
+        if wanted(&hash) {
+            return (hex::encode(nonce.to_le_bytes()), hash);
+        }
+    }
+
+    panic!("no nonce from {first} gave a wanted hash");
+}
+
+/// The nonce after one `submit` sends, as a search start.
+fn nonce_after(nonce: &str) -> u32 {
+    u32::from_le_bytes(hex::decode(nonce).unwrap().try_into().unwrap()) + 1
+}
+
+/// A mock node on Regtest, whose templates carry Regtest's target, so that a
+/// test can mine a real block in a few hashes.
+async fn regtest_node(options: MockNodeOptions) -> (SocketAddr, Submitted) {
+    mock_node_with(MockNodeOptions {
+        template_target: TemplateTarget::Regtest,
+        chain: MockChain::Regtest,
+        ..options
+    })
+    .await
 }
 
 /// Starts the bridge against a mock node, and returns its stratum address.

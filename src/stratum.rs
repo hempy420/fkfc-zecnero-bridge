@@ -11,8 +11,9 @@ use tokio::sync::watch;
 
 use crate::config::StratumConfig;
 use crate::job::header::{AssemblyError, HeaderPrefix, EXTRA_NONCE_LEN, MINER_NONCE_LEN};
-use crate::job::{target, JobStore, Share, Work};
+use crate::job::{target, JobStore, Share, ShareError, Work};
 use crate::node::{NodeClient, SubmitOutcome};
+use crate::pow::Verifier;
 
 use self::messages::{
     JobParams, KeepalivedParams, LoginParams, LoginResult, Notification, Request, Response,
@@ -31,6 +32,22 @@ mod tests;
 /// the bridge's memory without bound.
 pub const MAX_LINE: usize = 4096;
 
+/// The most characters of miner-supplied text the bridge stores or logs.
+pub const MAX_MINER_TEXT: usize = 64;
+
+/// How many bad shares in a row close a connection.
+pub const MAX_BAD_SHARES: u32 = 5;
+
+/// Miner-supplied text as the bridge stores and logs it: without control
+/// characters, so that a newline cannot start a forged log line, and cut to
+/// [`MAX_MINER_TEXT`] characters.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_MINER_TEXT)
+        .collect()
+}
+
 /// Everything a connection needs to serve a miner.
 #[derive(Debug)]
 pub struct Server {
@@ -46,8 +63,15 @@ pub struct Server {
     /// How to serve miners.
     pub config: StratumConfig,
 
+    /// Recomputes the proof of work of every share.
+    pub verifier: Verifier,
+
     /// How many miners are connected.
     connections: AtomicUsize,
+
+    /// The generation of the last work a block went to the node for. Held
+    /// while a block is submitted, so blocks go to the node one at a time.
+    submitted: tokio::sync::Mutex<Option<u64>>,
 }
 
 impl Server {
@@ -57,13 +81,16 @@ impl Server {
         work: watch::Receiver<Option<Arc<Work>>>,
         node: Arc<NodeClient>,
         config: StratumConfig,
+        verifier: Verifier,
     ) -> Self {
         Self {
             store,
             work,
             node,
             config,
+            verifier,
             connections: AtomicUsize::new(0),
+            submitted: tokio::sync::Mutex::new(None),
         }
     }
 }
@@ -88,10 +115,19 @@ pub async fn serve(listener: TcpListener, server: Arc<Server>) -> std::io::Resul
         tokio::spawn(async move {
             tracing::info!(%peer, connections, "miner connected");
 
-            if let Err(error) = session(stream, &server).await {
+            let mut connection = Session::new();
+
+            if let Err(error) = session(stream, &server, &mut connection).await {
                 tracing::debug!(%peer, %error, "miner disconnected");
             }
 
+            // A closed connection's jobs are worthless, and would hold room that
+            // the configured connections are owed.
+            server
+                .store
+                .lock()
+                .expect("job store lock is never poisoned")
+                .remove_owner(&connection.id);
             server.connections.fetch_sub(1, Ordering::SeqCst);
             tracing::info!(%peer, "miner disconnected");
         });
@@ -116,6 +152,16 @@ struct Session {
 
     /// Whether the miner has logged in.
     logged_in: bool,
+
+    /// The last job issued to this connection, which a repeated login is
+    /// answered with.
+    job: Option<JobParams>,
+
+    /// Whether to close the connection once the current reply is written.
+    closing: bool,
+
+    /// Bad shares since the last accepted one.
+    bad_shares: u32,
 }
 
 impl Session {
@@ -130,6 +176,23 @@ impl Session {
             jobs_issued: 0,
             label: String::new(),
             logged_in: false,
+            job: None,
+            closing: false,
+            bad_shares: 0,
+        }
+    }
+
+    /// Counts a bad share, and closes the connection after the reply to the
+    /// [`MAX_BAD_SHARES`]th in a row.
+    ///
+    /// Bad shares cost the miner nothing and the bridge a hash each, so they
+    /// cannot go on for long. A few are answered first, so that a miner whose
+    /// shares are refused reads why before it is cut off.
+    fn bad_share(&mut self) {
+        self.bad_shares += 1;
+
+        if self.bad_shares >= MAX_BAD_SHARES {
+            self.closing = true;
         }
     }
 
@@ -162,28 +225,30 @@ impl Session {
         let job_id = store
             .lock()
             .expect("job store lock is never poisoned")
-            .insert(work.clone(), prefix);
+            .insert(&self.id, work.clone(), prefix);
 
-        Ok(JobParams {
+        let job = JobParams {
             job_id,
             algo: ALGORITHM,
             blob,
             target,
             seed_hash: hex::encode(work.seed_hash),
             height: work.template.height,
-        })
+        };
+        self.job = Some(job.clone());
+
+        Ok(job)
     }
 }
 
 /// Reads a miner's requests and pushes it jobs until the connection ends.
-async fn session(stream: TcpStream, server: &Server) -> std::io::Result<()> {
+async fn session(stream: TcpStream, server: &Server, session: &mut Session) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
 
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let mut buffer = Vec::with_capacity(512);
     let mut work = server.work.clone();
-    let mut session = Session::new();
 
     loop {
         tokio::select! {
@@ -196,10 +261,14 @@ async fn session(stream: TcpStream, server: &Server) -> std::io::Result<()> {
                     continue;
                 }
 
-                let reply = handle_request(&line, &mut session, server, &mut work).await;
+                let reply = handle_request(&line, session, server, &mut work).await;
 
                 if let Some(reply) = reply {
                     write_line(&mut writer, &reply).await?;
+                }
+
+                if session.closing {
+                    return Ok(());
                 }
             }
 
@@ -294,6 +363,7 @@ async fn handle_request(
         "submit" => return Some(submit(request, id, session, server).await),
         "keepalived" => keepalived(request, id.clone(), session),
         method => {
+            let method = printable(method);
             tracing::warn!(%method, "a miner called a method the bridge does not have");
             serde_json::to_string(&Response::<()>::error(id, "Unknown method".to_string()))
         }
@@ -316,13 +386,30 @@ fn login(
     work: &mut watch::Receiver<Option<Arc<Work>>>,
 ) -> serde_json::Result<String> {
     let id = request.id.clone().unwrap_or(Value::Null);
+
+    // A connection logs in once. Another login is answered with its current
+    // job and changes nothing, so that repeating it cannot fill the job store.
+    if let (true, Some(job)) = (session.logged_in, session.job.clone()) {
+        tracing::debug!(miner = %session.label, "a miner logged in again, sending its current job");
+
+        return serde_json::to_string(&Response::ok(
+            id,
+            LoginResult {
+                id: session.id.clone(),
+                job,
+                status: "OK",
+                extensions: EXTENSIONS,
+            },
+        ));
+    }
+
     let params: LoginParams = serde_json::from_value(request.params).unwrap_or_default();
 
-    session.label = if params.login.is_empty() {
-        params.agent.clone()
+    session.label = printable(if params.login.is_empty() {
+        &params.agent
     } else {
-        params.login.clone()
-    };
+        &params.login
+    });
 
     // `borrow_and_update` marks this work as seen, so the connection is not
     // immediately pushed the job it is about to be given here.
@@ -347,7 +434,7 @@ fn login(
 
     tracing::info!(
         miner = %session.label,
-        agent = %params.agent,
+        agent = %printable(&params.agent),
         session = %session.id,
         height = job.height,
         "miner logged in",
@@ -365,10 +452,14 @@ fn login(
 }
 
 /// Answers a `submit`, submitting the block if the share is one.
-async fn submit(request: Request, id: Value, session: &Session, server: &Server) -> String {
+///
+/// A bad share counts toward closing the connection (see
+/// [`Session::bad_share`]), so that shares which cost the miner nothing cannot
+/// keep the hashing thread busy.
+async fn submit(request: Request, id: Value, session: &mut Session, server: &Server) -> String {
     let params: SubmitParams = match serde_json::from_value(request.params) {
         Ok(params) => params,
-        Err(_) => return error_reply(id, "Malformed share"),
+        Err(_) => return malformed(id, session),
     };
 
     if !session.logged_in || params.id != session.id {
@@ -377,7 +468,9 @@ async fn submit(request: Request, id: Value, session: &Session, server: &Server)
 
     if let Some(algo) = &params.algo {
         if algo != ALGORITHM {
+            let algo = printable(algo);
             tracing::warn!(%algo, "a miner submitted a share for another algorithm");
+            session.bad_share();
             return error_reply(id, "Unauthenticated");
         }
     }
@@ -386,39 +479,67 @@ async fn submit(request: Request, id: Value, session: &Session, server: &Server)
         decode_array::<MINER_NONCE_LEN>(&params.nonce),
         decode_array::<32>(&params.result),
     ) else {
-        return error_reply(id, "Malformed share");
+        return malformed(id, session);
     };
 
-    // The lock is released before the node is called, so one slow submission
-    // cannot hold up every other connection's shares.
-    let share = {
-        let mut store = server
-            .store
-            .lock()
-            .expect("job store lock is never poisoned");
+    let job_id = printable(&params.job_id);
 
-        store.accept(&params.job_id, nonce, result)
+    // The lock is released before hashing and before the node is called, so
+    // one slow share cannot hold up every other connection's.
+    let claim = server
+        .store
+        .lock()
+        .expect("job store lock is never poisoned")
+        .claim(&session.id, &params.job_id, nonce, result);
+
+    let claim = match claim {
+        Ok(claim) => claim,
+        Err(error) => return rejected(id, session, &job_id, error),
     };
 
-    let share = match share {
-        Ok(share) => share,
+    let computed = match server
+        .verifier
+        .check(claim.work.seed_hash, claim.pow_input)
+        .await
+    {
+        Ok(computed) => computed,
         Err(error) => {
-            tracing::info!(
-                miner = %session.label,
-                job_id = %params.job_id,
-                %error,
-                "rejected a share",
-            );
+            tracing::error!(%error, "could not recompute the proof of work of a share");
 
-            return error_reply(id, &error.to_string());
+            return error_reply(id, "Server error");
         }
     };
 
+    let share = match claim.judge(&computed) {
+        Ok(share) => share,
+        Err(error) => return rejected(id, session, &job_id, error),
+    };
+
+    session.bad_shares = 0;
+
     let Share::Block(block) = share else {
-        tracing::info!(miner = %session.label, job_id = %params.job_id, "share accepted");
+        tracing::info!(miner = %session.label, %job_id, "share accepted");
 
         return ok_reply(id, "OK");
     };
+
+    // One block per template, one at a time: a second winning share on a
+    // template is a competing block at the same height, which the node would
+    // not take over the first. On a chain whose target is easy, such as
+    // Regtest, that keeps a miner from turning every nonce into a
+    // `submitblock`.
+    let mut submitted = server.submitted.lock().await;
+
+    if submitted.is_some_and(|generation| generation >= block.generation) {
+        tracing::info!(
+            miner = %session.label,
+            height = block.height,
+            block = %block.block_hash_display(),
+            "a block from this template already went to the node, not submitting another",
+        );
+
+        return ok_reply(id, "OK");
+    }
 
     tracing::info!(
         miner = %session.label,
@@ -427,7 +548,15 @@ async fn submit(request: Request, id: Value, session: &Session, server: &Server)
         "share meets the network target, submitting the block",
     );
 
-    match server.node.submit_block(&block.hex).await {
+    let outcome = server.node.submit_block(&block.hex).await;
+
+    // A block the node could not be asked about is not counted, so the next
+    // winning share on the template is tried.
+    if outcome.is_ok() {
+        *submitted = Some(block.generation);
+    }
+
+    match outcome {
         Ok(SubmitOutcome::Accepted) => tracing::info!(
             height = block.height,
             block = %block.block_hash_display(),
@@ -456,6 +585,32 @@ async fn submit(request: Request, id: Value, session: &Session, server: &Server)
     // block: solo mining keeps no share accounting, and a rejection is the
     // operator's to read in this log.
     ok_reply(id, "OK")
+}
+
+/// Logs a rejected share and answers it with the message the miner shows its
+/// operator.
+///
+/// A bad share counts toward closing the connection.
+fn rejected(id: Value, session: &mut Session, job_id: &str, error: ShareError) -> String {
+    tracing::info!(
+        miner = %session.label,
+        %job_id,
+        %error,
+        "rejected a share",
+    );
+
+    if error.is_bad() {
+        session.bad_share();
+    }
+
+    error_reply(id, &error.to_string())
+}
+
+/// Answers a share whose fields cannot be read, which counts as a bad share.
+fn malformed(id: Value, session: &mut Session) -> String {
+    session.bad_share();
+
+    error_reply(id, "Malformed share")
 }
 
 /// Answers a `keepalived`.
