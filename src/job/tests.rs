@@ -368,3 +368,52 @@ fn retired_jobs_and_a_closed_connection_s_jobs_are_dropped() {
     assert_eq!(store.held_by(OWNER), 0);
     assert_eq!(store.held_by("00000000000000bb"), 1);
 }
+
+#[test]
+fn a_low_difficulty_share_is_not_recorded() {
+    let mut store = JobStore::new(8, 8);
+    let mut work = (*work(1)).clone();
+
+    // A hard share target, so the losing hash is below it.
+    work.share_target = work.network_target;
+    let work = Arc::new(work);
+    let job_id = store.insert(OWNER, work.clone(), prefix(&work, 0x77));
+
+    // A share whose hash does not meet the target is refused without its nonce
+    // being kept, so a stream of junk shares cannot grow the set without bound.
+    for nonce in 0u32..32 {
+        assert_eq!(
+            store.claim(OWNER, &job_id, nonce.to_le_bytes(), losing_hash()),
+            Err(ShareError::LowDifficulty),
+        );
+    }
+
+    assert_eq!(store.submitted_count(&job_id), 0);
+}
+
+#[test]
+fn a_job_stops_taking_nonces_at_its_cap() {
+    let mut store = JobStore::new(8, 8).with_nonce_cap(4);
+    let work = work(1);
+    let job_id = store.insert(OWNER, work.clone(), prefix(&work, 0x88));
+
+    // Four distinct target-meeting nonces fill the set.
+    for nonce in 0u32..4 {
+        assert!(accept(&mut store, &job_id, nonce.to_le_bytes(), WINNING_HASH).is_ok());
+    }
+
+    assert_eq!(store.submitted_count(&job_id), 4);
+
+    // A fifth distinct nonce is refused, and the set does not grow.
+    assert_eq!(
+        store.claim(OWNER, &job_id, 4u32.to_le_bytes(), WINNING_HASH),
+        Err(ShareError::NonceSetFull),
+    );
+    assert_eq!(store.submitted_count(&job_id), 4);
+
+    // A nonce already in the set is still a duplicate, not a full-set refusal.
+    assert_eq!(
+        store.claim(OWNER, &job_id, 0u32.to_le_bytes(), WINNING_HASH),
+        Err(ShareError::DuplicateShare),
+    );
+}

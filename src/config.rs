@@ -271,6 +271,14 @@ impl Default for MiningConfig {
 /// that a share found just before a new template on the same tip still counts.
 pub const MIN_JOBS_PER_CONNECTION: usize = 2;
 
+/// The most nonces one job records before it takes no more, when
+/// [`StratumConfig::max_nonces_per_job`] is left at its default.
+///
+/// A job lives only until the tip changes (about one block time) and is then
+/// retired, so an honest miner records far fewer than this even at a low share
+/// difficulty. The cap bounds the memory a single job can hold.
+pub const DEFAULT_MAX_NONCES_PER_JOB: usize = 100_000;
+
 /// How to serve miners.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -297,6 +305,47 @@ pub struct StratumConfig {
     /// otherwise take hours to find a block on; those shares are logged and
     /// never submitted.
     pub share_difficulty: Option<u64>,
+
+    /// How many connections one source address may hold at once.
+    ///
+    /// A home rig runs a handful of miner processes behind one address, so the
+    /// default leaves room for several while stopping one address from taking
+    /// every slot of `max_connections`.
+    pub max_connections_per_address: usize,
+
+    /// Seconds a connection has to send its `login` before it is closed.
+    ///
+    /// A miner logs in as soon as it connects, so the only connections this
+    /// closes are ones that connect and then send nothing.
+    pub login_timeout_secs: u64,
+
+    /// Seconds a logged-in connection may send nothing before it is closed.
+    ///
+    /// The bridge advertises the `keepalive` extension, so XMRig sends a
+    /// `keepalived` every 60 seconds even between shares; the default is several
+    /// times that, so an honest miner is never dropped while an abandoned
+    /// connection is. Raise it for a miner that does not keep the connection
+    /// alive and mines solo at the network target.
+    pub idle_timeout_secs: u64,
+
+    /// Seconds one write to a miner may take before the connection is closed.
+    ///
+    /// A miner that stops reading cannot be allowed to hold a connection open
+    /// forever; a job or a reply that cannot be written in this time ends it.
+    pub write_timeout_secs: u64,
+
+    /// How many bad shares (a wrong proof of work, or an unreadable share) one
+    /// source address may send, across its connections, before it is refused
+    /// for `ban_secs`. An accepted share from the address clears the count.
+    pub ban_after_bad_shares: u32,
+
+    /// Seconds a source address is refused after it reaches
+    /// `ban_after_bad_shares`.
+    pub ban_secs: u64,
+
+    /// The most nonces one job records before it takes no more
+    /// ([`DEFAULT_MAX_NONCES_PER_JOB`]). At least one is always taken.
+    pub max_nonces_per_job: usize,
 }
 
 impl Default for StratumConfig {
@@ -306,6 +355,13 @@ impl Default for StratumConfig {
             keep_jobs: 64,
             max_connections: 32,
             share_difficulty: None,
+            max_connections_per_address: 8,
+            login_timeout_secs: 30,
+            idle_timeout_secs: 300,
+            write_timeout_secs: 30,
+            ban_after_bad_shares: 20,
+            ban_secs: 600,
+            max_nonces_per_job: DEFAULT_MAX_NONCES_PER_JOB,
         }
     }
 }

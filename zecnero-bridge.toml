@@ -48,8 +48,11 @@ poll_interval_secs = 10
 retry_interval_secs = 5
 
 [stratum]
-# Where miners connect. 127.0.0.1 accepts miners on this machine only; use
-# 0.0.0.0:3333 for miners on other machines on your network.
+# Where miners connect. The bridge has no authentication of its own: every
+# connection that reaches it is served. 127.0.0.1 accepts miners on this
+# machine only. To mine from other machines, bind to this machine's LAN
+# address, or to 0.0.0.0, only behind a firewall that admits just your own
+# machines. Never expose this port to the internet.
 listen_addr = "127.0.0.1:3333"
 
 # How many recent jobs to keep, across every connection. Each connection
@@ -58,6 +61,38 @@ keep_jobs = 64
 
 # How many miners may be connected at once.
 max_connections = 32
+
+# How many connections one source address may hold at once, so one address
+# cannot take every slot of max_connections. A home rig runs a few miner
+# processes behind one address.
+max_connections_per_address = 8
+
+# Seconds a connection has to send its login before it is closed. A miner logs
+# in as soon as it connects.
+login_timeout_secs = 30
+
+# Seconds a logged-in connection may send nothing before it is closed. The
+# bridge advertises the keepalive extension, so XMRig sends a keepalived every
+# 60 s; raise this for a miner that does not and mines solo at the network
+# target.
+idle_timeout_secs = 300
+
+# Seconds one write to a miner may take before the connection is closed, so a
+# miner that stops reading cannot hold a connection open forever.
+write_timeout_secs = 30
+
+# How many bad shares (a wrong proof of work, or an unreadable share) one
+# source address may send, across its connections, before it is refused for
+# ban_secs. An accepted share from the address clears the count.
+ban_after_bad_shares = 20
+
+# Seconds a source address is refused after it reaches ban_after_bad_shares.
+ban_secs = 600
+
+# The most nonces one job records before it takes no more. A job is retired
+# when the tip changes, so an honest miner records far fewer even at a low
+# share difficulty.
+max_nonces_per_job = 100000
 
 # An easier target to issue jobs at, as a stratum difficulty. A share takes
 # about this many hashes, so one arrives about every share_difficulty /
