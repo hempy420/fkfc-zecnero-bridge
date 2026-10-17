@@ -18,6 +18,7 @@ use zecnero_bridge::job::target::{hash_meets_target, regtest_pow_limit};
 use zecnero_bridge::job::u256::U256;
 use zecnero_bridge::node::{NodeClient, TESTNET_GENESIS_HASH};
 use zecnero_bridge::pow::{build_cache, build_vm};
+use zecnero_bridge::stratum::messages::Algorithm;
 
 /// The template fixture, the same one the unit tests use.
 const TEMPLATE_JSON: &str = include_str!("data/template.json");
@@ -1017,7 +1018,7 @@ fn mine_from(job: &Value, first: u32, wanted: impl Fn(&[u8; 32]) -> bool) -> (St
         .try_into()
         .unwrap();
     let mut input = hex::decode(job["blob"].as_str().unwrap()).unwrap();
-    let vm = build_vm(build_cache(&key).unwrap()).unwrap();
+    let vm = build_vm(Algorithm::V1, build_cache(&key).unwrap()).unwrap();
 
     for nonce in first..first + 10_000 {
         input[108..112].copy_from_slice(&nonce.to_le_bytes());

@@ -9,6 +9,7 @@ use std::fmt;
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::job::u256::U256;
+use crate::stratum::messages::Algorithm;
 
 #[cfg(test)]
 mod tests;
@@ -236,6 +237,25 @@ pub struct BlockTemplate {
     /// [`Self::seed_hash`].
     #[serde(rename = "seedheight")]
     pub seed_height: Option<u32>,
+
+    /// The proof-of-work algorithm of [`Self::height`]: `rx/zecnero` below
+    /// NU2, `rx/zecnero2` from NU2 on (`docs/plans/bridge-node-contract.md`
+    /// section 13). Absent from a node that predates NU2; read it with
+    /// [`Self::algorithm`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algo: Option<String>,
+}
+
+impl BlockTemplate {
+    /// The template's proof-of-work algorithm: its `algo`, or `rx/zecnero`
+    /// when the node sent none. `Err` holds a name the bridge does not know,
+    /// whose work it cannot serve.
+    pub fn algorithm(&self) -> Result<Algorithm, String> {
+        match &self.algo {
+            None => Ok(Algorithm::V1),
+            Some(name) => Algorithm::from_name(name).ok_or_else(|| name.clone()),
+        }
+    }
 }
 
 /// A RandomX key as the node's `seedhash` field carries it: hex in the byte

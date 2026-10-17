@@ -18,8 +18,8 @@ use crate::node::{NodeClient, SubmitOutcome};
 use crate::pow::Verifier;
 
 use self::messages::{
-    JobParams, KeepalivedParams, LoginParams, LoginResult, Notification, Request, Response,
-    StatusResult, SubmitParams, ALGORITHM, EXTENSIONS,
+    Algorithm, JobParams, KeepalivedParams, LoginParams, LoginResult, Notification, Request,
+    Response, StatusResult, SubmitParams, EXTENSIONS,
 };
 
 pub mod messages;
@@ -453,6 +453,13 @@ struct Session {
 
     /// Bad shares since the last accepted one.
     bad_shares: u32,
+
+    /// The algorithms the miner listed at login, if it sent a list.
+    algorithms: Option<Vec<String>>,
+
+    /// The last algorithm this connection was warned it did not list, so the
+    /// warning is logged once per switch rather than once per job.
+    warned: Option<Algorithm>,
 }
 
 impl Session {
@@ -471,6 +478,8 @@ impl Session {
             job: None,
             closing: false,
             bad_shares: 0,
+            algorithms: None,
+            warned: None,
         }
     }
 
@@ -504,6 +513,36 @@ impl Session {
         extra_nonce
     }
 
+    /// Logs, once per algorithm, that the miner is given work under an
+    /// algorithm it did not list at login.
+    ///
+    /// The job is sent anyway: the algorithm is the node's for the height, and
+    /// there is no other work to give. XMRig refuses a job whose algorithm it
+    /// cannot mine, so this line is what tells the operator why it stopped,
+    /// typically a miner that predates NU2 meeting the first `rx/zecnero2`
+    /// job.
+    fn warn_unlisted(&mut self, algorithm: Algorithm) {
+        let Some(algorithms) = &self.algorithms else {
+            return;
+        };
+
+        if algorithms.iter().any(|name| name == algorithm.name()) {
+            self.warned = None;
+            return;
+        }
+
+        if self.warned != Some(algorithm) {
+            self.warned = Some(algorithm);
+            tracing::warn!(
+                miner = %self.label,
+                %algorithm,
+                listed = ?algorithms,
+                "the miner did not list the node's algorithm and will not mine it: update \
+                 xmrig-zecnero (rx/zecnero2 is the proof of work from NU2 on)",
+            );
+        }
+    }
+
     /// Cuts a job for this connection from the current work, and records it.
     fn issue_job(
         &mut self,
@@ -519,9 +558,11 @@ impl Session {
             .expect("job store lock is never poisoned")
             .insert(&self.id, work.clone(), prefix);
 
+        self.warn_unlisted(work.algorithm);
+
         let job = JobParams {
             job_id,
-            algo: ALGORITHM,
+            algo: work.algorithm.name(),
             blob,
             target,
             seed_hash: hex::encode(work.seed_hash),
@@ -725,6 +766,7 @@ fn login(
     } else {
         &params.login
     });
+    session.algorithms = params.algo.clone();
 
     // `borrow_and_update` marks this work as seen, so the connection is not
     // immediately pushed the job it is about to be given here.
@@ -781,14 +823,18 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
         return error_reply(id, "Unauthenticated");
     }
 
-    if let Some(algo) = &params.algo {
-        if algo != ALGORITHM {
-            let algo = printable(algo);
-            tracing::warn!(%algo, "a miner submitted a share for another algorithm");
-            note_bad_share(server, session);
-            return error_reply(id, "Unauthenticated");
-        }
-    }
+    let algorithm = match &params.algo {
+        None => None,
+        Some(algo) => match Algorithm::from_name(algo) {
+            Some(algorithm) => Some(algorithm),
+            None => {
+                let algo = printable(algo);
+                tracing::warn!(%algo, "a miner submitted a share for another algorithm");
+                note_bad_share(server, session);
+                return error_reply(id, "Unauthenticated");
+            }
+        },
+    };
 
     let (Some(nonce), Some(result)) = (
         decode_array::<MINER_NONCE_LEN>(&params.nonce),
@@ -805,7 +851,7 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
         .store
         .lock()
         .expect("job store lock is never poisoned")
-        .claim(&session.id, &params.job_id, nonce, result);
+        .claim(&session.id, &params.job_id, nonce, result, algorithm);
 
     let claim = match claim {
         Ok(claim) => claim,
@@ -814,7 +860,7 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
 
     let computed = match server
         .verifier
-        .check(claim.work.seed_hash, claim.pow_input)
+        .check(claim.work.algorithm, claim.work.seed_hash, claim.pow_input)
         .await
     {
         Ok(computed) => computed,
@@ -860,6 +906,7 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
     tracing::info!(
         miner = %session.label,
         height = block.height,
+        algorithm = %block.algorithm,
         block = %block.block_hash_display(),
         "share meets the network target, submitting the block",
     );

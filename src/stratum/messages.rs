@@ -9,9 +9,65 @@ use serde_json::Value;
 /// The JSON-RPC version every message carries.
 pub const JSONRPC_VERSION: &str = "2.0";
 
-/// The algorithm identifier a job is issued under (specification section
-/// 5.4.1).
+/// The algorithm identifier of RandomX v1, the proof of work below NU2
+/// (specification section 5.4.1).
 pub const ALGORITHM: &str = "rx/zecnero";
+
+/// The algorithm identifier of RandomX v2, the proof of work from NU2 on
+/// (specification section 5.4.1).
+pub const ALGORITHM_V2: &str = "rx/zecnero2";
+
+/// The proof-of-work algorithm of a job: the node's `algo` for the template's
+/// height (`docs/plans/bridge-node-contract.md` section 13).
+///
+/// The bridge never works it out from a height: it copies what each template
+/// says. A template without `algo` comes from a node that predates NU2, whose
+/// work is [`Algorithm::V1`].
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum Algorithm {
+    /// `rx/zecnero`: the RandomX v1 hash is compared with the target.
+    #[default]
+    V1,
+
+    /// `rx/zecnero2`: the commitment `BLAKE2b-256(blob || hash)` of the
+    /// RandomX v2 hash is compared with the target (NU2).
+    V2,
+}
+
+impl Algorithm {
+    /// Both algorithms, oldest first.
+    pub const ALL: [Algorithm; 2] = [Algorithm::V1, Algorithm::V2];
+
+    /// The name miners and the node use for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Algorithm::V1 => ALGORITHM,
+            Algorithm::V2 => ALGORITHM_V2,
+        }
+    }
+
+    /// The algorithm of a name, or `None` for any other.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|algorithm| algorithm.name() == name)
+    }
+
+    /// What a share's `result` is under this algorithm: the value compared
+    /// with the target.
+    pub fn result_name(self) -> &'static str {
+        match self {
+            Algorithm::V1 => "hash",
+            Algorithm::V2 => "commitment",
+        }
+    }
+}
+
+impl std::fmt::Display for Algorithm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
 
 /// The stratum extensions the bridge advertises.
 ///
@@ -53,6 +109,42 @@ pub struct LoginParams {
     /// An optional rig identifier, for logging.
     #[serde(default)]
     pub rigid: Option<String>,
+
+    /// The algorithms the miner can mine, which XMRig lists when the pool
+    /// advertises the `algo` extension. `None` when it sent no list, or
+    /// something that is not a list, which leaves the rest of the login
+    /// readable.
+    #[serde(
+        default,
+        deserialize_with = "algorithm_list",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub algo: Option<Vec<String>>,
+}
+
+impl LoginParams {
+    /// Whether the miner said it can mine `algorithm`: `None` when it sent no
+    /// list, so nothing is known.
+    pub fn lists(&self, algorithm: Algorithm) -> Option<bool> {
+        self.algo
+            .as_ref()
+            .map(|names| names.iter().any(|name| name == algorithm.name()))
+    }
+}
+
+/// Reads a login's `algo` list: the strings of an array, or `None` for anything
+/// else.
+fn algorithm_list<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+
+    Ok(value.as_array().map(|names| {
+        names
+            .iter()
+            .filter_map(|name| name.as_str().map(str::to_string))
+            .collect()
+    }))
 }
 
 /// The parameters of a `submit`.
@@ -68,14 +160,21 @@ pub struct SubmitParams {
     /// offset 108.
     pub nonce: String,
 
-    /// The proof-of-work hash, hex, in the order it is read as a
-    /// little-endian integer.
+    /// The value compared with the target, hex, in the order it is read as a
+    /// little-endian integer: the RandomX hash under `rx/zecnero`, its
+    /// commitment under `rx/zecnero2`.
     pub result: String,
 
     /// The algorithm the miner used, sent because the bridge advertises the
     /// `algo` extension.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub algo: Option<String>,
+
+    /// Under `rx/zecnero2`, the RandomX v2 hash whose commitment is `result`,
+    /// hex, as XMRig sends it for Monero's `rx/2`. The bridge recomputes the
+    /// commitment itself, so it does not rely on this value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment: Option<String>,
 }
 
 /// The parameters of a `keepalived`.
@@ -92,7 +191,7 @@ pub struct JobParams {
     /// The identifier the miner echoes in a `submit`.
     pub job_id: String,
 
-    /// The algorithm, always [`ALGORITHM`].
+    /// The algorithm: the template's `algo` ([`Algorithm::name`]).
     pub algo: &'static str,
 
     /// The 140-byte proof-of-work input, hex.

@@ -29,7 +29,9 @@ fn accept(
     nonce: [u8; MINER_NONCE_LEN],
     result: [u8; 32],
 ) -> Result<Share, ShareError> {
-    store.claim(OWNER, job_id, nonce, result)?.judge(&result)
+    store
+        .claim(OWNER, job_id, nonce, result, None)?
+        .judge(&result)
 }
 
 /// Work over the template fixture, at the given generation.
@@ -38,6 +40,23 @@ fn work(generation: u64) -> Arc<Work> {
     let network_target = header::check_template(&template, Network::Mainnet).unwrap();
 
     Arc::new(Work {
+        algorithm: Algorithm::V1,
+        template: Arc::new(template),
+        seed_hash: [0x11; 32],
+        network_target,
+        share_target: network_target,
+        generation,
+    })
+}
+
+/// Work over the template fixture under `rx/zecnero2`.
+fn work_v2(generation: u64) -> Arc<Work> {
+    let mut template = template();
+    template.algo = Some("rx/zecnero2".to_string());
+    let network_target = header::check_template(&template, Network::Mainnet).unwrap();
+
+    Arc::new(Work {
+        algorithm: template.algorithm().unwrap(),
         template: Arc::new(template),
         seed_hash: [0x11; 32],
         network_target,
@@ -235,7 +254,7 @@ fn a_share_whose_hash_is_not_the_recomputed_one_is_invalid() {
     // A zero hash passes every check that needs no hashing, and is then
     // compared with what the bridge recomputed for that nonce.
     let claim = store
-        .claim(OWNER, &job_id, [1, 0, 0, 0], WINNING_HASH)
+        .claim(OWNER, &job_id, [1, 0, 0, 0], WINNING_HASH, None)
         .unwrap();
     assert_eq!(&claim.pow_input[108..112], [1, 0, 0, 0]);
 
@@ -245,7 +264,7 @@ fn a_share_whose_hash_is_not_the_recomputed_one_is_invalid() {
     // The nonce was used up: sending the same claim again is a duplicate.
     assert_eq!(
         store
-            .claim(OWNER, &job_id, [1, 0, 0, 0], WINNING_HASH)
+            .claim(OWNER, &job_id, [1, 0, 0, 0], WINNING_HASH, None)
             .unwrap_err(),
         ShareError::DuplicateShare
     );
@@ -262,13 +281,15 @@ fn the_recomputed_hash_decides_both_targets() {
     // A hash between the two targets, sent and recomputed alike: a share.
     let mut between = [0u8; 32];
     between[29] = 0x40;
-    let claim = store.claim(OWNER, &job_id, [2, 0, 0, 0], between).unwrap();
+    let claim = store
+        .claim(OWNER, &job_id, [2, 0, 0, 0], between, None)
+        .unwrap();
     assert_eq!(claim.judge(&between), Ok(Share::ShareOnly));
 
     // The same, under the network target: a block from this work's
     // generation.
     let claim = store
-        .claim(OWNER, &job_id, [3, 0, 0, 0], WINNING_HASH)
+        .claim(OWNER, &job_id, [3, 0, 0, 0], WINNING_HASH, None)
         .unwrap();
     let Ok(Share::Block(block)) = claim.judge(&WINNING_HASH) else {
         panic!("a recomputed zero hash meets every target");
@@ -294,19 +315,19 @@ fn one_connection_s_jobs_never_push_out_another_s() {
     assert_eq!(store.held_by(other), 1);
 
     let claim = store
-        .claim(other, &theirs, [1, 0, 0, 0], WINNING_HASH)
+        .claim(other, &theirs, [1, 0, 0, 0], WINNING_HASH, None)
         .unwrap();
     assert!(claim.judge(&WINNING_HASH).is_ok());
 
     // The busy connection's dropped jobs are late work, its newest still good.
     assert_eq!(
         store
-            .claim(busy, &mine[0], [1, 0, 0, 0], WINNING_HASH)
+            .claim(busy, &mine[0], [1, 0, 0, 0], WINNING_HASH, None)
             .unwrap_err(),
         ShareError::StaleJob
     );
     assert!(store
-        .claim(busy, &mine[39], [1, 0, 0, 0], WINNING_HASH)
+        .claim(busy, &mine[39], [1, 0, 0, 0], WINNING_HASH, None)
         .is_ok());
 }
 
@@ -318,14 +339,26 @@ fn another_connection_s_job_is_not_one_of_this_connection_s() {
 
     assert_eq!(
         store
-            .claim("00000000000000bb", &job_id, [1, 0, 0, 0], WINNING_HASH)
+            .claim(
+                "00000000000000bb",
+                &job_id,
+                [1, 0, 0, 0],
+                WINNING_HASH,
+                None
+            )
             .unwrap_err(),
         ShareError::UnknownJob
     );
 
     // And its nonce was not used up by the attempt.
     assert!(store
-        .claim("00000000000000aa", &job_id, [1, 0, 0, 0], WINNING_HASH)
+        .claim(
+            "00000000000000aa",
+            &job_id,
+            [1, 0, 0, 0],
+            WINNING_HASH,
+            None
+        )
         .is_ok());
 }
 
@@ -345,7 +378,7 @@ fn an_identifier_the_store_never_issued_is_an_invalid_job_id() {
     ] {
         assert_eq!(
             store
-                .claim(OWNER, job_id, [1, 0, 0, 0], WINNING_HASH)
+                .claim(OWNER, job_id, [1, 0, 0, 0], WINNING_HASH, None)
                 .unwrap_err(),
             ShareError::UnknownJob,
             "{job_id}"
@@ -383,7 +416,7 @@ fn a_low_difficulty_share_is_not_recorded() {
     // being kept, so a stream of junk shares cannot grow the set without bound.
     for nonce in 0u32..32 {
         assert_eq!(
-            store.claim(OWNER, &job_id, nonce.to_le_bytes(), losing_hash()),
+            store.claim(OWNER, &job_id, nonce.to_le_bytes(), losing_hash(), None),
             Err(ShareError::LowDifficulty),
         );
     }
@@ -406,14 +439,116 @@ fn a_job_stops_taking_nonces_at_its_cap() {
 
     // A fifth distinct nonce is refused, and the set does not grow.
     assert_eq!(
-        store.claim(OWNER, &job_id, 4u32.to_le_bytes(), WINNING_HASH),
+        store.claim(OWNER, &job_id, 4u32.to_le_bytes(), WINNING_HASH, None),
         Err(ShareError::NonceSetFull),
     );
     assert_eq!(store.submitted_count(&job_id), 4);
 
     // A nonce already in the set is still a duplicate, not a full-set refusal.
     assert_eq!(
-        store.claim(OWNER, &job_id, 0u32.to_le_bytes(), WINNING_HASH),
+        store.claim(OWNER, &job_id, 0u32.to_le_bytes(), WINNING_HASH, None),
         Err(ShareError::DuplicateShare),
     );
+}
+
+#[test]
+fn work_carries_the_template_s_algorithm() {
+    assert_eq!(work(1).algorithm, Algorithm::V1);
+    assert_eq!(work_v2(1).algorithm, Algorithm::V2);
+}
+
+#[test]
+fn a_share_naming_its_job_s_algorithm_is_judged_under_either() {
+    let mut store = JobStore::new(8, 4);
+    let v1 = work(1);
+    let v2 = work_v2(1);
+
+    let v1_job = store.insert(OWNER, v1.clone(), prefix(&v1, 0x01));
+    let v2_job = store.insert(OWNER, v2.clone(), prefix(&v2, 0x02));
+
+    // Under rx/zecnero2 `result` is the commitment, which is what meets the
+    // target; the store claims it exactly as it claims a v1 hash. (The winning
+    // value is recomputed in pow.rs; here it is passed through `judge`.)
+    let Ok(Share::Block(block)) = store
+        .claim(
+            OWNER,
+            &v2_job,
+            [1, 0, 0, 0],
+            WINNING_HASH,
+            Some(Algorithm::V2),
+        )
+        .unwrap()
+        .judge(&WINNING_HASH)
+    else {
+        panic!("a zero commitment meets every target");
+    };
+    assert_eq!(block.algorithm, Algorithm::V2);
+
+    let Ok(Share::Block(block)) = store
+        .claim(
+            OWNER,
+            &v1_job,
+            [1, 0, 0, 0],
+            WINNING_HASH,
+            Some(Algorithm::V1),
+        )
+        .unwrap()
+        .judge(&WINNING_HASH)
+    else {
+        panic!("a zero hash meets every target");
+    };
+    assert_eq!(block.algorithm, Algorithm::V1);
+
+    // No algorithm named: the job's is assumed, as before NU2.
+    assert!(store
+        .claim(OWNER, &v2_job, [2, 0, 0, 0], WINNING_HASH, None)
+        .is_ok());
+}
+
+#[test]
+fn a_share_naming_another_algorithm_than_its_job_s_is_refused_and_keeps_its_nonce() {
+    let mut store = JobStore::new(8, 4);
+    let v1 = work(1);
+    let v2 = work_v2(1);
+    let v1_job = store.insert(OWNER, v1.clone(), prefix(&v1, 0x01));
+    let v2_job = store.insert(OWNER, v2.clone(), prefix(&v2, 0x02));
+
+    assert_eq!(
+        store
+            .claim(
+                OWNER,
+                &v2_job,
+                [1, 0, 0, 0],
+                WINNING_HASH,
+                Some(Algorithm::V1)
+            )
+            .unwrap_err(),
+        ShareError::WrongAlgorithm,
+    );
+    assert_eq!(
+        store
+            .claim(
+                OWNER,
+                &v1_job,
+                [1, 0, 0, 0],
+                WINNING_HASH,
+                Some(Algorithm::V2)
+            )
+            .unwrap_err(),
+        ShareError::WrongAlgorithm,
+    );
+    assert_eq!(ShareError::WrongAlgorithm.to_string(), "Wrong algorithm");
+
+    // A wrong-algorithm share is not bad and did not record its nonce, so the
+    // right share still counts.
+    assert!(!ShareError::WrongAlgorithm.is_bad());
+    assert!(store
+        .claim(
+            OWNER,
+            &v2_job,
+            [1, 0, 0, 0],
+            WINNING_HASH,
+            Some(Algorithm::V2)
+        )
+        .is_ok());
 }

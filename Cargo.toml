@@ -13,8 +13,9 @@ dirs = "6"
 hex = "0.4"
 rand = "0.9"
 # RandomX with the Zecnero Argon2 salt, pinned by revision as zecnerod pins it, so that a build
-# cannot silently lose the salt (specification section 5.4.1).
-randomx-rs = { git = "https://gitlab.com/zecnero/randomx-rs-zecnero.git", rev = "2065ff09ff0fe002ba3aae7b5dc2f08085f38aa7" }
+# cannot silently lose the salt (specification section 5.4.1). The v2.0.1 binding adds FLAG_V2 and
+# the commitment, the proof of work of rx/zecnero2 from NU2 (specification section 5.4.1).
+randomx-rs = { git = "https://gitlab.com/zecnero/randomx-rs-zecnero.git", rev = "ed081513ecb7e69a4f78ad4fa6cab1cf9ceb8aa1" }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
