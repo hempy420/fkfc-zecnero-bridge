@@ -1104,3 +1104,46 @@ fn bad_shares_add_up_across_one_connection_at_a_time_and_old_entries_are_pruned(
         "only the address with a connection is kept"
     );
 }
+
+#[tokio::test]
+async fn a_share_for_the_other_algorithm_neither_counts_nor_resets_an_address_s_bad_shares() {
+    let (server, _work_tx) = server_configured(|config| config.ban_after_bad_shares = 3);
+    let mut miner = Session::new();
+    let job = logged_in(&server, &mut miner, login_request(1));
+
+    // A name the bridge does not serve is an unreadable share, counted by the
+    // connection and by its address.
+    for nonce in 1..=2 {
+        let reply = send(&server, &mut miner, &job, nonce, [0; 32], Some("rx/0")).await;
+        assert_eq!(reply, "Unauthenticated");
+    }
+
+    // The job is rx/zecnero's. A share named for rx/zecnero2 is refused before
+    // it is hashed or its nonce is recorded, so it costs the bridge no more
+    // than a late share and, like one, counts toward neither limit.
+    for nonce in 3..=12 {
+        let reply = send(
+            &server,
+            &mut miner,
+            &job,
+            nonce,
+            [0; 32],
+            Some("rx/zecnero2"),
+        )
+        .await;
+        assert_eq!(reply, "Wrong algorithm");
+        assert!(!miner.closing);
+    }
+
+    assert_eq!(miner.bad_shares, 2);
+
+    // The address's third bad share bans it, short of the five in a row that
+    // close a connection on their own.
+    let reply = send(&server, &mut miner, &job, 13, [0; 32], Some("rx/0")).await;
+    assert_eq!(reply, "Unauthenticated");
+    assert!(miner.closing);
+    assert_eq!(
+        server.peers.admit(miner.addr, Instant::now()),
+        Err(Rejection::Banned)
+    );
+}
