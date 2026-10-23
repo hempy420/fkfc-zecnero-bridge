@@ -106,6 +106,11 @@ pub enum ShareError {
     /// The RandomX hash the bridge recomputed is not the one the miner sent.
     #[error("Invalid share")]
     InvalidShare,
+
+    /// This job has already recorded as many nonces as it keeps, so no further
+    /// share for it is taken. A miner sees new work on the next template.
+    #[error("Too many shares for this job")]
+    NonceSetFull,
 }
 
 impl ShareError {
@@ -131,6 +136,10 @@ pub struct JobStore {
 
     /// How many jobs to keep for one connection.
     per_connection: usize,
+
+    /// The most nonces one job records before it takes no more
+    /// ([`StratumConfig::max_nonces_per_job`](crate::config::StratumConfig::max_nonces_per_job)).
+    max_nonces: usize,
 
     /// Jobs from generations below this one are worthless.
     stale_before: u64,
@@ -168,9 +177,20 @@ impl JobStore {
             jobs: VecDeque::new(),
             keep: keep.max(1),
             per_connection: per_connection.max(1),
+            max_nonces: crate::config::DEFAULT_MAX_NONCES_PER_JOB,
             stale_before: 0,
             next_id: 0,
         }
+    }
+
+    /// Sets the most nonces one job records before it takes no more.
+    ///
+    /// A share that meets its target records its nonce, so a chain whose share
+    /// target is easy, or a low `share_difficulty`, can make the set grow. The
+    /// cap bounds the memory one job holds; at least one nonce is always taken.
+    pub fn with_nonce_cap(mut self, max_nonces: usize) -> Self {
+        self.max_nonces = max_nonces.max(1);
+        self
     }
 
     /// Records a job issued to the connection `owner` and returns the
@@ -225,6 +245,16 @@ impl JobStore {
         self.jobs.iter().filter(|job| job.owner == owner).count()
     }
 
+    /// How many nonces have been recorded for `job_id`, for tests that a junk
+    /// share leaves the set empty and that it stops at the cap.
+    #[cfg(test)]
+    pub fn submitted_count(&self, job_id: &str) -> usize {
+        self.jobs
+            .iter()
+            .find(|job| job.id == job_id)
+            .map_or(0, |job| job.submitted.len())
+    }
+
     /// Whether `job_id` is an identifier this store issued, whether or not it
     /// still holds the job.
     fn issued(&self, job_id: &str) -> bool {
@@ -254,6 +284,7 @@ impl JobStore {
         result: [u8; 32],
     ) -> Result<Claim, ShareError> {
         let stale_before = self.stale_before;
+        let max_nonces = self.max_nonces;
         let issued = self.issued(job_id);
 
         let Some(job) = self.jobs.iter_mut().find(|job| job.id == job_id) else {
@@ -272,15 +303,24 @@ impl JobStore {
             return Err(ShareError::StaleJob);
         }
 
-        if !job.submitted.insert(nonce) {
-            return Err(ShareError::DuplicateShare);
-        }
-
         // The miner's own hash first: a share that does not even claim the
-        // target costs no hash.
+        // target costs no hash and leaves no nonce behind, so a stream of junk
+        // shares cannot grow the set.
         if !target::hash_meets_target(&result, job.work.share_target) {
             return Err(ShareError::LowDifficulty);
         }
+
+        if job.submitted.contains(&nonce) {
+            return Err(ShareError::DuplicateShare);
+        }
+
+        // Only nonces that meet the target are recorded, and no more than the
+        // cap, so one job holds a bounded set however easy the share target is.
+        if job.submitted.len() >= max_nonces {
+            return Err(ShareError::NonceSetFull);
+        }
+
+        job.submitted.insert(nonce);
 
         Ok(Claim {
             work: job.work.clone(),

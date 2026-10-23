@@ -58,7 +58,9 @@ pub async fn run(config: Config) -> Result<(), BridgeError> {
         );
     }
 
-    let store = Arc::new(Mutex::new(JobStore::new(keep_jobs, per_connection)));
+    let store = Arc::new(Mutex::new(
+        JobStore::new(keep_jobs, per_connection).with_nonce_cap(config.stratum.max_nonces_per_job),
+    ));
     let (work_tx, work_rx) = watch::channel(None);
 
     let listen_addr = config.stratum.listen_addr;

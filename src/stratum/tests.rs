@@ -258,6 +258,21 @@ async fn a_request_line_without_a_newline_cannot_grow_without_bound() {
 /// A server over the template fixture, whose share target every hash meets,
 /// with a node that is never reached: no share in these tests is a block.
 fn server() -> Server {
+    server_with_sender().0
+}
+
+/// A server, and the sender of the work it serves. A test that drives the whole
+/// [`session`] loop keeps the sender, so `work.changed()` does not fire at once
+/// and end the session before the miner is served.
+fn server_with_sender() -> (Server, watch::Sender<Option<Arc<Work>>>) {
+    server_configured(|_| {})
+}
+
+/// [`server_with_sender`], with the stratum configuration changed before the
+/// server (and so its [`Peers`] limits) is built.
+fn server_configured(
+    tweak: impl FnOnce(&mut StratumConfig),
+) -> (Server, watch::Sender<Option<Arc<Work>>>) {
     use crate::config::NodeConfig;
     use crate::job::header::tests::template;
     use crate::job::{header, Work};
@@ -283,17 +298,20 @@ fn server() -> Server {
     })
     .unwrap();
 
-    let config = StratumConfig::default();
+    let mut config = StratumConfig::default();
+    tweak(&mut config);
     let (keep_jobs, per_connection) = config.job_limits();
-    let (_, work) = watch::channel(Some(work));
+    let (work_tx, work_rx) = watch::channel(Some(work));
 
-    Server::new(
+    let server = Server::new(
         Arc::new(Mutex::new(JobStore::new(keep_jobs, per_connection))),
-        work,
+        work_rx,
         Arc::new(node),
         config,
         Verifier::start().unwrap(),
-    )
+    );
+
+    (server, work_tx)
 }
 
 /// A `login` request.
@@ -698,4 +716,326 @@ async fn a_newline_in_a_miner_s_label_cannot_start_a_log_line() {
     assert!(log.contains(&format!("method=nope{forged}")), "{log}");
     assert!(log.contains(&format!("job_id=x{forged}")), "{log}");
     assert!(!log.lines().any(|line| line.starts_with(forged)), "{log}");
+}
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use tokio::net::TcpStream;
+
+/// A source address for the per-address tests.
+fn ip(last: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(127, 0, 0, last))
+}
+
+#[test]
+fn an_address_over_its_connection_limit_is_refused() {
+    let peers = Peers::new(100, 2, 20, Duration::from_secs(600));
+    let now = Instant::now();
+
+    assert!(peers.admit(ip(1), now).is_ok());
+    assert!(peers.admit(ip(1), now).is_ok());
+    assert_eq!(peers.admit(ip(1), now), Err(Rejection::TooManyForAddress));
+
+    // Another address still has room.
+    assert!(peers.admit(ip(2), now).is_ok());
+
+    // A released connection frees a slot for the first address.
+    peers.release(ip(1), now);
+    assert!(peers.admit(ip(1), now).is_ok());
+}
+
+#[test]
+fn the_total_connection_limit_is_enforced_across_addresses() {
+    let peers = Peers::new(1, 8, 20, Duration::from_secs(600));
+    let now = Instant::now();
+
+    assert!(peers.admit(ip(1), now).is_ok());
+    assert_eq!(peers.admit(ip(2), now), Err(Rejection::Full));
+}
+
+#[test]
+fn an_address_is_banned_after_too_many_bad_shares_and_the_ban_expires() {
+    let ban = Duration::from_secs(600);
+    let peers = Peers::new(100, 8, 3, ban);
+    let now = Instant::now();
+
+    peers.admit(ip(1), now).unwrap();
+    assert!(!peers.record_bad_share(ip(1), now));
+    assert!(!peers.record_bad_share(ip(1), now));
+    assert!(
+        peers.record_bad_share(ip(1), now),
+        "the third bad share bans it"
+    );
+
+    // A banned address is refused a new connection.
+    assert_eq!(peers.admit(ip(1), now), Err(Rejection::Banned));
+
+    // After the ban it is admitted again.
+    let later = now + ban + Duration::from_secs(1);
+    assert!(peers.admit(ip(1), later).is_ok());
+}
+
+#[test]
+fn an_accepted_share_clears_an_address_s_bad_share_count() {
+    let peers = Peers::new(100, 8, 3, Duration::from_secs(600));
+    let now = Instant::now();
+
+    peers.admit(ip(1), now).unwrap();
+    peers.record_bad_share(ip(1), now);
+    peers.record_bad_share(ip(1), now);
+    peers.record_good_share(ip(1));
+
+    assert!(!peers.record_bad_share(ip(1), now));
+    assert!(!peers.record_bad_share(ip(1), now));
+    assert!(
+        peers.record_bad_share(ip(1), now),
+        "the count restarted after the accepted share",
+    );
+}
+
+#[test]
+fn ban_off_never_bans() {
+    let peers = Peers::new(100, 8, 0, Duration::from_secs(600));
+    let now = Instant::now();
+
+    for _ in 0..1000 {
+        assert!(!peers.record_bad_share(ip(1), now));
+    }
+}
+
+/// A connected pair: a client, and the server side of its connection.
+async fn connected_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = TcpStream::connect(addr).await.unwrap();
+    let (server_side, _) = listener.accept().await.unwrap();
+
+    (client, server_side)
+}
+
+#[tokio::test]
+async fn a_connection_that_never_logs_in_is_closed_after_the_login_timeout() {
+    let (mut server, _work_tx) = server_with_sender();
+    server.config.login_timeout_secs = 1;
+
+    let (mut client, server_side) = connected_pair().await;
+    let handle = tokio::spawn(async move {
+        let mut connection = Session::new();
+        session(server_side, &server, &mut connection).await
+    });
+
+    // The client sends nothing; the server closes it within the login timeout.
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut byte))
+        .await
+        .expect("the bridge closed the connection before the test timed out")
+        .unwrap();
+
+    assert_eq!(read, 0, "the bridge closed the idle connection");
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_logged_in_connection_is_closed_after_the_idle_timeout() {
+    let (mut server, _work_tx) = server_with_sender();
+    server.config.idle_timeout_secs = 1;
+    server.config.login_timeout_secs = 10;
+
+    let (client, server_side) = connected_pair().await;
+    let (read_half, mut write_half) = client.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    let handle = tokio::spawn(async move {
+        let mut connection = Session::new();
+        session(server_side, &server, &mut connection).await
+    });
+
+    write_half
+        .write_all(
+            b"{\"id\":1,\"method\":\"login\",\"params\":{\"login\":\"x\",\"pass\":\"x\",\"agent\":\"XMRig\"}}\n",
+        )
+        .await
+        .unwrap();
+
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(line.contains("\"result\""), "{line}");
+
+    // The miner then sends nothing, and is closed within the idle timeout.
+    line.clear();
+    let read = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+        .await
+        .expect("the bridge closed the connection before the test timed out")
+        .unwrap();
+
+    assert_eq!(read, 0, "the bridge closed the idle connection: {line}");
+    handle.await.unwrap().unwrap();
+}
+
+/// A writer that never makes progress, to prove the write timeout fires.
+struct PendingWriter;
+
+impl tokio::io::AsyncWrite for PendingWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Pending
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn a_write_that_never_completes_times_out() {
+    let mut writer = PendingWriter;
+    let error = write_line(&mut writer, "x", Duration::from_millis(50))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+}
+
+/// A listener that returns `errors` accept errors before delegating to a real
+/// one, so a test can prove `serve_with` survives them.
+struct FlakyListener {
+    inner: TcpListener,
+    errors: AtomicUsize,
+}
+
+impl Accept for FlakyListener {
+    async fn accept(&self) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
+        if self.errors.load(Ordering::SeqCst) > 0 {
+            self.errors.fetch_sub(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "injected accept error",
+            ));
+        }
+
+        self.inner.accept().await
+    }
+}
+
+#[tokio::test]
+async fn serve_keeps_running_after_an_accept_error() {
+    let (server, _work_tx) = server_with_sender();
+    let server = Arc::new(server);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let flaky = FlakyListener {
+        inner: listener,
+        errors: AtomicUsize::new(3),
+    };
+
+    tokio::spawn(serve_with(flaky, server, Duration::from_millis(10)));
+
+    // Once the injected errors are past, the bridge accepts a miner and answers
+    // its login: it did not stop on the errors.
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    write_half
+        .write_all(
+            b"{\"id\":1,\"method\":\"login\",\"params\":{\"login\":\"x\",\"pass\":\"x\",\"agent\":\"XMRig\"}}\n",
+        )
+        .await
+        .unwrap();
+
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+        .await
+        .expect("the bridge answered after the accept errors")
+        .unwrap();
+
+    assert!(line.contains("\"result\""), "{line}");
+}
+
+#[tokio::test]
+async fn an_address_over_the_limit_is_refused_by_serve() {
+    let (server, _work_tx) = server_configured(|config| config.max_connections_per_address = 1);
+    let server = Arc::new(server);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(serve_with(listener, server, Duration::from_millis(10)));
+
+    // The first connection is served and answers a login.
+    let first = TcpStream::connect(addr).await.unwrap();
+    let (read_half, mut write_half) = first.into_split();
+    let mut reader = BufReader::new(read_half);
+    write_half
+        .write_all(
+            b"{\"id\":1,\"method\":\"login\",\"params\":{\"login\":\"x\",\"pass\":\"x\",\"agent\":\"XMRig\"}}\n",
+        )
+        .await
+        .unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(line.contains("\"result\""), "{line}");
+
+    // A second connection from the same address is admitted at the TCP level
+    // and then closed without a reply.
+    let second = TcpStream::connect(addr).await.unwrap();
+    let (second_read, _second_write) = second.into_split();
+    let mut second_reader = BufReader::new(second_read);
+    let mut closed = String::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), second_reader.read_line(&mut closed))
+        .await
+        .expect("the refused connection was closed")
+        .unwrap();
+
+    assert_eq!(read, 0, "the second connection was refused and closed");
+}
+
+#[test]
+fn bad_shares_add_up_across_one_connection_at_a_time_and_old_entries_are_pruned() {
+    let ban = Duration::from_secs(600);
+    let peers = Peers::new(100, 8, 3, ban);
+    let now = Instant::now();
+
+    // One connection at a time: admit, one bad share, release.
+    for round in 0..2 {
+        peers.admit(ip(1), now).unwrap();
+        assert!(!peers.record_bad_share(ip(1), now), "round {round}");
+        peers.release(ip(1), now);
+    }
+
+    peers.admit(ip(1), now).unwrap();
+    assert!(
+        peers.record_bad_share(ip(1), now),
+        "the third bad share, on the third connection, bans the address",
+    );
+    peers.release(ip(1), now);
+    assert_eq!(peers.admit(ip(1), now), Err(Rejection::Banned));
+
+    // Once the ban and its window are over, an address that never comes back
+    // is forgotten, so the table stays bounded.
+    let later = now + ban * 2 + PRUNE_INTERVAL;
+    peers.admit(ip(2), later).unwrap();
+    assert_eq!(
+        peers.tracked(),
+        1,
+        "only the address with a connection is kept"
+    );
 }
