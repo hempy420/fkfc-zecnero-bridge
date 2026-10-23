@@ -5,6 +5,39 @@ All notable changes to zecnero-bridge are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [0.1.3] - Unreleased
+
+These fixes come from reports in #bugs.
+
+### Fixed
+
+- A connection is closed if it does not log in within `login_timeout_secs`
+  (default 30), sends nothing for `idle_timeout_secs` (default 300), or cannot
+  be written to within `write_timeout_secs` (default 30), so an idle or
+  unresponsive connection no longer holds a slot. The bridge advertises the
+  `keepalive` extension, so XMRig pings every 60 s and is never dropped while
+  mining; raise `idle_timeout_secs` for a miner that does not keep alive and
+  mines solo at the network target.
+- One source address holds at most `max_connections_per_address` connections
+  (default 8), so one address cannot take every slot of `max_connections`.
+- Bad shares (a wrong proof of work, or an unreadable share) are counted per
+  source address, across its connections and across reconnecting, and after
+  `ban_after_bad_shares` (default 20) the address is refused for `ban_secs`
+  (default 600). The count lapses `ban_secs` after the address's last bad
+  share, and an accepted share from the address clears it. The per-connection close after five
+  bad shares in a row stays.
+- A share is checked against its job's target before its nonce is recorded, so a
+  stream of low-difficulty shares no longer grows a job's nonce set, and each
+  job records at most `max_nonces_per_job` nonces (default 100000).
+- A failed `accept` is logged and retried after a short pause, so a transient
+  listener error no longer stops the bridge.
+
+### Changed
+
+- `docs/config.md` and the generated `zecnero-bridge.toml` say that the bridge
+  has no authentication of its own: bind to a LAN address or `0.0.0.0` only
+  behind a firewall, and never expose the port to the internet.
+
 ## [0.1.2] - Unreleased
 
 These fixes come from reports in #bugs.

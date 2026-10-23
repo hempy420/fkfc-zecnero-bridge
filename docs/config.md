@@ -106,10 +106,25 @@ A top-level `network = ...`, as in `zecnerod.toml`, is accepted and ignored:
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `listen_addr` | socket address | `"127.0.0.1:3333"` | Where miners connect. `127.0.0.1` accepts miners on this machine only; `0.0.0.0:3333` accepts them from the network. |
+| `listen_addr` | socket address | `"127.0.0.1:3333"` | Where miners connect. `127.0.0.1` accepts miners on this machine only. To mine from other machines, bind to this machine's LAN address, or `0.0.0.0`, and see the warning below. |
 | `keep_jobs` | integer | `64` | How many recent jobs to keep, across every connection. Each connection holds `keep_jobs / max_connections` of them, at least 2, so one miner's new jobs never push out another's. Must be larger than `max_connections`; a smaller value is raised to 2 per connection, with a warning. A share for a job that is gone is answered `Job not found`. |
 | `max_connections` | integer | `32` | How many miners may be connected at once. |
+| `max_connections_per_address` | integer | `8` | How many connections one source address may hold at once, so one address cannot take every slot of `max_connections`. A home rig runs a few miner processes behind one address. |
+| `login_timeout_secs` | integer | `30` | Seconds a connection has to send its `login` before it is closed. A miner logs in as soon as it connects. |
+| `idle_timeout_secs` | integer | `300` | Seconds a logged-in connection may send nothing before it is closed. The bridge advertises the `keepalive` extension, so XMRig sends a `keepalived` every 60 s; raise this for a miner that does not and mines solo at the network target. |
+| `write_timeout_secs` | integer | `30` | Seconds one write to a miner may take before the connection is closed, so a miner that stops reading cannot hold a connection open for good. |
+| `ban_after_bad_shares` | integer | `20` | Bad shares (a wrong proof of work, or an unreadable share) one source address may send, across its connections, before it is refused for `ban_secs`. The count survives reconnecting and lapses `ban_secs` after the address's last bad share; an accepted share from the address clears it. `0` turns banning off. |
+| `ban_secs` | integer | `600` | Seconds a source address is refused after it reaches `ban_after_bad_shares`. |
+| `max_nonces_per_job` | integer | `100000` | The most nonces one job records before it takes no more. A job is retired when the tip changes, so an honest miner records far fewer even at a low share difficulty. |
 | `share_difficulty` | integer | unset | An easier target to issue jobs at, as a stratum difficulty `D`: the share target is `2^256 / D`, or the network target if that is easier. A share takes about `D` hashes, so one arrives about every `D / hashrate` seconds (10000 is about 10 s at 1 kH/s). The miner counts these shares as accepted; only shares that also meet the network target are submitted as blocks. Unset means the network target: every share is a block, and a solo miner can show nothing accepted for a long time. |
+
+The bridge has no authentication of its own: every connection that reaches the
+listen address is served. Keep it on `127.0.0.1` unless you mine from other
+machines; then bind to this machine's LAN address, or `0.0.0.0`, only behind a
+firewall that admits just your own machines, and never expose the port to the
+internet. The limits above (`max_connections`, `max_connections_per_address`,
+the timeouts and the bad-share ban) bound what one address can do, but they are
+not a substitute for a firewall.
 
 The job's `target` field is the top 64 bits of the share target,
 little-endian, which XMRig shows as difficulty `0xffffffffffffffff / target`:
