@@ -272,6 +272,12 @@ async fn the_bridge_detects_regtest_checks_a_template_and_mines_a_block() {
                 }),
             )
             .await;
+
+        // A hash that misses the target is answered as a low-difficulty
+        // share, which is not a bad share, so the next nonce is tried.
+        if reply["error"]["message"] == "Low difficulty share" {
+            continue;
+        }
         assert!(reply["error"].is_null(), "{reply}");
 
         // Give the node a moment to verify and commit the block.
