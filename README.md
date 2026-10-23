@@ -31,7 +31,9 @@ zecnerod  --(getblocktemplate over RPC)-->  zecnero-bridge  --(stratum jobs)--> 
           <--(submitblock)------------------                <--(shares)---------
 ```
 
-The bridge polls the node for templates, hands out stratum jobs, collects shares, recomputes the RandomX hash of each one, and submits a share whose hash meets the network target back to the node as a block. The check runs in RandomX light mode, with one 256 MiB cache for the current key.
+The bridge polls the node for templates, hands out stratum jobs, collects shares, recomputes the proof of work of each one, and submits a share that meets the network target back to the node as a block. The check runs in RandomX light mode, with one 256 MiB cache for the current key.
+
+From NU2 the proof of work is `rx/zecnero2`, RandomX v2 with the Zecnero salt: each job names its algorithm, `rx/zecnero` below NU2 and `rx/zecnero2` from it, as the node's template does, and under `rx/zecnero2` the bridge checks the share's commitment, `BLAKE2b-256(input || hash)`, as for Monero's `rx/2`.
 
 Solo mining means exactly that. A found block pays the full subsidy to the address you configured. No block means no payout, however long you run.
 
@@ -64,6 +66,8 @@ Then point the miner at the bridge:
 
 The address that gets paid is the node's `miner_address`. The `user` field in the miner config is a label and the bridge ignores it.
 
+`algo` is only the fallback for a job that names no algorithm. XMRig takes each job's algorithm from the job, so it switches to `rx/zecnero2` at the NU2 height with no restart. From NU2 the node has to be zecnerod 0.3.0 or later and the miner an xmrig-zecnero that mines `rx/zecnero2`; the bridge logs a warning for a node or a miner that predates NU2.
+
 ## Configuration
 
 `zecnero-bridge generate -o zecnero-bridge.toml` writes a complete config file, with every key, its default, and what it does. The full schema, the credential and network logic, and the messages the bridge prints are in [docs/config.md](docs/config.md).
@@ -80,6 +84,7 @@ Worth knowing: Regtest difficulty is trivial, so blocks arrive as fast as the mi
 |---|---|
 | Template polling and stratum jobs | Working on Regtest |
 | Share validation (each share's RandomX hash recomputed) and block submission | Working on Regtest |
+| `rx/zecnero2` share check (each share's commitment recomputed, from NU2) | Checked against the `rx/zecnero2` vectors; not yet run against a node across NU2 |
 | Multiple concurrent miners | Supported |
 | Testnet | Live since 2026-09-24, shipped by the miner installer |
 | Mainnet | Not launched, planned for Q4 2026 |

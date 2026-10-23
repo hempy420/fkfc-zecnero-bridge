@@ -131,6 +131,11 @@ little-endian, which XMRig shows as difficulty `0xffffffffffffffff / target`:
 the configured `share_difficulty`, or the network's when that is unset or
 easier.
 
+The job's `algo` field is the node's proof-of-work algorithm for the
+template's height: `rx/zecnero` below NU2, `rx/zecnero2` from it. A share
+that names an algorithm other than its job's is answered `Wrong algorithm`
+and does not count toward `ban_after_bad_shares`.
+
 The block pays the `miner_address` under `[mining]` in `zecnerod.toml`. The
 miner's user name (`-u`) is ignored.
 
