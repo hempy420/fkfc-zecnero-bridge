@@ -46,4 +46,4 @@ Do not open a public issue or merge request for a vulnerability. Email **securit
 
 ## License
 
-Licensed under either the Apache License 2.0 or the MIT license, at your option (`license = "MIT OR Apache-2.0"` in `Cargo.toml`), matching zecnerod. Contributions are accepted under the same terms. The README refers to `LICENSE-APACHE` and `LICENSE-MIT`; those files are not in the repository yet.
+Licensed under either the Apache License 2.0 or the MIT license, at your option (`license = "MIT OR Apache-2.0"` in `Cargo.toml`; the texts are in `LICENSE-APACHE` and `LICENSE-MIT`), matching zecnerod. Contributions are accepted under the same terms.
