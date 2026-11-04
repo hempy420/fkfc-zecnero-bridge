@@ -8,6 +8,7 @@ use thiserror::Error;
 use self::header::{HeaderPrefix, MINER_NONCE_LEN, POW_INPUT_LEN};
 use self::u256::U256;
 use crate::node::template::BlockTemplate;
+use crate::stratum::messages::Algorithm;
 
 pub mod header;
 pub mod target;
@@ -39,6 +40,13 @@ pub struct Work {
 
     /// Counts templates, so that work for a superseded tip can be retired.
     pub generation: u64,
+
+    /// The proof-of-work algorithm, from the template's `algo`
+    /// ([`BlockTemplate::algorithm`]). It decides what the bridge recomputes
+    /// and what a share's `result` is: the RandomX hash under `rx/zecnero`,
+    /// its commitment under `rx/zecnero2`. Either way `result` is what meets
+    /// the target.
+    pub algorithm: Algorithm,
 }
 
 /// A share that met its job's target.
@@ -57,6 +65,9 @@ pub enum Share {
 pub struct BlockSubmission {
     /// The height of the block.
     pub height: u32,
+
+    /// The algorithm the block was mined under.
+    pub algorithm: Algorithm,
 
     /// The generation of the work the block was cut from
     /// ([`Work::generation`]), so that the node is given at most one block per
@@ -111,6 +122,10 @@ pub enum ShareError {
     /// share for it is taken. A miner sees new work on the next template.
     #[error("Too many shares for this job")]
     NonceSetFull,
+
+    /// The share names an algorithm other than its job's.
+    #[error("Wrong algorithm")]
+    WrongAlgorithm,
 }
 
 impl ShareError {
@@ -268,11 +283,13 @@ impl JobStore {
     /// Checks a share against its job before any hashing, and records its
     /// nonce.
     ///
-    /// `result` is the RandomX hash the miner says meets the target. It is
-    /// not taken on the miner's word: this passes only what costs nothing to
-    /// check, and [`Claim::judge`] compares it with the hash the bridge
-    /// recomputes. `owner` is the connection the share comes from: another
-    /// connection's job is not one of its own.
+    /// `result` is the value the job's algorithm compares with the target: the
+    /// RandomX hash under `rx/zecnero`, its commitment under `rx/zecnero2`. It
+    /// is not taken on the miner's word: this passes only what costs nothing
+    /// to check, and [`Claim::judge`] compares it with what the bridge
+    /// recomputes for the job's algorithm. `owner` is the connection the share
+    /// comes from: another connection's job is not one of its own. `algorithm`
+    /// is the one the share names, if it names one, and must be the job's.
     ///
     /// The claim is owned, so the caller can release the store's lock before
     /// hashing.
@@ -282,6 +299,7 @@ impl JobStore {
         job_id: &str,
         nonce: [u8; MINER_NONCE_LEN],
         result: [u8; 32],
+        algorithm: Option<Algorithm>,
     ) -> Result<Claim, ShareError> {
         let stale_before = self.stale_before;
         let max_nonces = self.max_nonces;
@@ -301,6 +319,12 @@ impl JobStore {
 
         if job.work.generation < stale_before {
             return Err(ShareError::StaleJob);
+        }
+
+        // Before the nonce is recorded, so a share named for the wrong
+        // algorithm can be resubmitted under the right one.
+        if algorithm.is_some_and(|algorithm| algorithm != job.work.algorithm) {
+            return Err(ShareError::WrongAlgorithm);
         }
 
         // The miner's own hash first: a share that does not even claim the
@@ -341,16 +365,20 @@ pub struct Claim {
     /// share's nonce.
     pub pow_input: [u8; POW_INPUT_LEN],
 
-    /// The RandomX hash the miner says meets the target.
+    /// The value the miner says meets the target: the RandomX hash under
+    /// `rx/zecnero`, its commitment under `rx/zecnero2`
+    /// ([`Work::algorithm`]).
     result: [u8; 32],
 }
 
 impl Claim {
-    /// Judges the share by the RandomX hash the bridge recomputed for it
-    /// (`computed`) and, if it is a block, assembles it.
+    /// Judges the share by the proof-of-work value the bridge recomputed for
+    /// it (`computed`) and, if it is a block, assembles it.
     ///
-    /// The miner's `result` must be that hash. Both targets are then compared
-    /// with the recomputed hash.
+    /// `computed` is what the job's algorithm compares with the target: the
+    /// RandomX hash under `rx/zecnero`, its commitment under `rx/zecnero2`
+    /// ([`crate::pow::Verifier::check`]). The miner's `result` must be that
+    /// value. Both targets are then compared with it.
     pub fn judge(self, computed: &[u8; 32]) -> Result<Share, ShareError> {
         if *computed != self.result {
             return Err(ShareError::InvalidShare);
@@ -366,6 +394,7 @@ impl Claim {
 
         Ok(Share::Block(Box::new(BlockSubmission {
             height: self.work.template.height,
+            algorithm: self.work.algorithm,
             generation: self.work.generation,
             block_hash: header::block_hash(&self.pow_input),
             hex: hex::encode(header::serialize_block(

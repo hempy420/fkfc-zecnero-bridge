@@ -5,6 +5,41 @@ All notable changes to zecnero-bridge are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [0.2.0] - Unreleased
+
+The bridge for NU2, which changes the proof of work to `rx/zecnero2` (RandomX
+v2 with the Zecnero salt). From the NU2 height it needs zecnerod 0.3.0 or
+later, and miners need an xmrig-zecnero that mines `rx/zecnero2`.
+
+### Added
+
+- `rx/zecnero2`. Every job names the proof-of-work algorithm of its template's
+  height, from the `algo` field of the node's `getblocktemplate`:
+  `rx/zecnero` below NU2, `rx/zecnero2` from it. XMRig takes the algorithm from
+  each job, so a miner switches at the NU2 height with no restart and no
+  configuration change.
+- Under `rx/zecnero2` the bridge rechecks a share's commitment,
+  `BLAKE2b-256(input || hash)` of its RandomX v2 hash, against the targets, as
+  for Monero's `rx/2`; under `rx/zecnero` it rechecks the RandomX hash, as
+  before. The node's `submitblock` stays the authority.
+- A miner that did not list a job's algorithm at login is named in a warning,
+  once per switch, so a miner that predates NU2 shows up in the log when it
+  stops at the first `rx/zecnero2` job.
+
+### Changed
+
+- A node that sends no `algo` predates NU2: the bridge serves `rx/zecnero` and
+  warns that zecnerod has to be updated before NU2. A template whose `algo` the
+  bridge does not know is not served.
+- The share check keeps one machine for the current algorithm and key, so the
+  switch to `rx/zecnero2` rebuilds the 256 MiB cache once at NU2, and once
+  after a reorganization below it, never per share.
+- A share that names an algorithm other than its job's is answered
+  `Wrong algorithm` without using up its nonce, and is not a bad share. A share
+  for an algorithm the bridge does not serve is still a bad share.
+- `randomx-rs` is pinned at the RandomX v2.0.1 binding (`ed081513`), which adds
+  `FLAG_V2` and the commitment.
+
 ## [0.1.3] - Unreleased
 
 These fixes come from reports in #bugs.

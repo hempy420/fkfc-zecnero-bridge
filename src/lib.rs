@@ -22,6 +22,7 @@ use crate::job::{share_target, JobStore, Work};
 use crate::node::template::{self, BlockTemplate};
 use crate::node::{NodeClient, NodeError, ProposalOutcome};
 use crate::pow::Verifier;
+use crate::stratum::messages::Algorithm;
 use crate::stratum::Server;
 
 pub mod config;
@@ -234,6 +235,7 @@ pub async fn check_template(config: &Config) -> Result<(), BridgeError> {
 
     let target = header::check_template(&template, network)?;
     tracing::info!(target = %format_args!("{target:#x}"), "the template agrees with itself");
+    log_algorithm(&template, None);
 
     let prefix = HeaderPrefix::new(&template, [0u8; EXTRA_NONCE_LEN])?;
     let pow_input = *prefix.job_blob()?;
@@ -272,10 +274,11 @@ async fn template_task(
     verifier: Verifier,
 ) {
     let mut seeds: HashMap<u32, [u8; 32]> = HashMap::new();
-    let mut prepared: Option<[u8; 32]> = None;
+    let mut prepared: Option<(Algorithm, [u8; 32])> = None;
     let mut long_poll_id: Option<String> = None;
     let mut previous_tip: Option<[u8; 32]> = None;
     let mut generation: u64 = 0;
+    let mut algorithm: Option<Algorithm> = None;
     let mut waiting_for_sync = false;
 
     loop {
@@ -337,13 +340,15 @@ async fn template_task(
         {
             Ok(work) => {
                 generation += 1;
+                log_algorithm(&work.template, algorithm);
+                algorithm = Some(work.algorithm);
 
-                // The share check's machine is built as soon as the key
-                // changes, so the first share on new work does not wait for a
-                // cache.
-                if prepared != Some(work.seed_hash) {
-                    verifier.prepare(work.seed_hash);
-                    prepared = Some(work.seed_hash);
+                // The share check's machine is built as soon as the algorithm
+                // or key changes, so the first share on new work does not wait
+                // for a cache.
+                if prepared != Some((work.algorithm, work.seed_hash)) {
+                    verifier.prepare(work.algorithm, work.seed_hash);
+                    prepared = Some((work.algorithm, work.seed_hash));
                 }
 
                 let tip = work.template.previous_block_hash.internal_order();
@@ -391,15 +396,48 @@ async fn build_work(
     generation: u64,
 ) -> Result<Work, BridgeError> {
     let network_target = header::check_template(&template, network)?;
+    let algorithm = template
+        .algorithm()
+        .map_err(header::AssemblyError::UnknownAlgorithm)?;
     let seed_hash = seed_hash(node, &template, seeds).await?;
 
     Ok(Work {
+        algorithm,
         seed_hash,
         network_target,
         share_target: share_target(network_target, stratum.share_difficulty),
         generation,
         template: Arc::new(template),
     })
+}
+
+/// Logs a template's algorithm when it differs from the previous work's
+/// (`previous`), or on the first template: the switch to `rx/zecnero2` at NU2
+/// and back after a reorganization below it, and a node that predates NU2.
+fn log_algorithm(template: &BlockTemplate, previous: Option<Algorithm>) {
+    let Ok(algorithm) = template.algorithm() else {
+        return;
+    };
+
+    if previous == Some(algorithm) {
+        return;
+    }
+
+    if template.algo.is_none() {
+        tracing::warn!(
+            height = template.height,
+            "the node's template has no algo field, so the node predates NU2: serving rx/zecnero. \
+             Update zecnerod before NU2, or it stops following the network there",
+        );
+    } else if previous.is_some() {
+        tracing::info!(
+            height = template.height,
+            %algorithm,
+            "the node's proof-of-work algorithm changed: new jobs are {algorithm}",
+        );
+    } else {
+        tracing::info!(height = template.height, %algorithm, "proof-of-work algorithm");
+    }
 }
 
 /// The RandomX key for a template's height (specification section 5.4.2).

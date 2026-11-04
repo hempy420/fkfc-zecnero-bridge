@@ -7,10 +7,12 @@
 //! the stratum sessions send shares to.
 //!
 //! The proof-of-work value is the RandomX hash of the 140-byte input under the
-//! key of its height (specification section 5.4.1). The thread keeps one cache,
-//! for the most recent key, with one machine over it. Jobs for an older key are
-//! retired when the tip that changes the key arrives, so no share needs a
-//! second cache.
+//! key of its height (specification section 5.4.1), compared with the target.
+//! From NU2 (`rx/zecnero2`) it is instead the commitment `BLAKE2b-256(input ||
+//! hash)` of the RandomX v2 hash, as for Monero's `rx/2`. The thread keeps one
+//! machine, for the most recent algorithm and key, over one cache. Jobs for an
+//! older key are retired when the tip that changes the key arrives, and the
+//! algorithm changes only at NU2, so no share needs a second machine.
 
 use std::sync::mpsc;
 use std::thread;
@@ -21,6 +23,7 @@ use thiserror::Error;
 use tokio::sync::oneshot;
 
 use crate::job::header::POW_INPUT_LEN;
+use crate::stratum::messages::Algorithm;
 
 #[cfg(test)]
 mod tests;
@@ -56,15 +59,16 @@ pub enum VerifyError {
 
 /// A request to the hashing thread.
 enum Request {
-    /// Hash one input, and answer.
+    /// Compute one share's proof-of-work value, and answer.
     Check {
+        algorithm: Algorithm,
         key: [u8; 32],
         input: [u8; POW_INPUT_LEN],
         reply: oneshot::Sender<Result<[u8; 32], VerifyError>>,
     },
 
     /// Build the cache and machine for new work ahead of its first share.
-    Prepare { key: [u8; 32] },
+    Prepare { algorithm: Algorithm, key: [u8; 32] },
 }
 
 /// A handle to the hashing thread. Cheap to clone.
@@ -86,25 +90,31 @@ impl Verifier {
         thread::Builder::new()
             .name("randomx".into())
             .spawn(move || {
-                let mut machine = LatestKey::default();
+                let mut machine: LatestKey<(Algorithm, [u8; 32]), RandomXVM> = LatestKey::default();
 
                 for request in requests {
                     match request {
-                        Request::Check { key, input, reply } => {
+                        Request::Check {
+                            algorithm,
+                            key,
+                            input,
+                            reply,
+                        } => {
                             let result = machine
-                                .get_or_try_insert_with(&key, build_machine)
-                                .and_then(|vm| hash(vm, &input));
+                                .get_or_try_insert_with(&(algorithm, key), build_machine)
+                                .and_then(|vm| pow_value(algorithm, vm, &input));
                             let _ = reply.send(result);
                         }
-                        Request::Prepare { key } => {
-                            if machine.get(&key).is_some() {
+                        Request::Prepare { algorithm, key } => {
+                            if machine.get(&(algorithm, key)).is_some() {
                                 continue;
                             }
 
                             let started = Instant::now();
 
-                            match machine.get_or_try_insert_with(&key, build_machine) {
+                            match machine.get_or_try_insert_with(&(algorithm, key), build_machine) {
                                 Ok(_) => tracing::info!(
+                                    %algorithm,
                                     key = %hex::encode(key),
                                     millis = started.elapsed().as_millis() as u64,
                                     "built a RandomX light-mode machine",
@@ -122,35 +132,42 @@ impl Verifier {
         Ok(Self { sender })
     }
 
-    /// The RandomX hash of `input` under `key`.
+    /// The proof-of-work value of `input` under `key` for `algorithm`: the
+    /// RandomX hash under `rx/zecnero`, its commitment under `rx/zecnero2`.
     ///
     /// Each connection waits for its share's answer before it reads its next
     /// request, so no more checks are queued than there are miners.
     pub async fn check(
         &self,
+        algorithm: Algorithm,
         key: [u8; 32],
         input: [u8; POW_INPUT_LEN],
     ) -> Result<[u8; 32], VerifyError> {
         let (reply, answer) = oneshot::channel();
 
         self.sender
-            .send(Request::Check { key, input, reply })
+            .send(Request::Check {
+                algorithm,
+                key,
+                input,
+                reply,
+            })
             .map_err(|_| VerifyError::Stopped)?;
 
         answer.await.map_err(|_| VerifyError::Stopped)?
     }
 
-    /// Builds the cache and machine for `key` ahead of the first share, if
-    /// they are not there.
-    pub fn prepare(&self, key: [u8; 32]) {
-        let _ = self.sender.send(Request::Prepare { key });
+    /// Builds the cache and machine for `algorithm` and `key` ahead of the
+    /// first share, if they are not there.
+    pub fn prepare(&self, algorithm: Algorithm, key: [u8; 32]) {
+        let _ = self.sender.send(Request::Prepare { algorithm, key });
     }
 }
 
 /// Checks that the library hashes with the Zecnero salt, as zecnerod does
 /// before it starts.
 pub fn check_salt() -> Result<(), VerifyError> {
-    let vm = build_vm(build_cache(SALT_CHECK_KEY)?)?;
+    let vm = build_vm(Algorithm::V1, build_cache(SALT_CHECK_KEY)?)?;
     let actual = hash(&vm, SALT_CHECK_INPUT)?;
 
     if actual != SALT_CHECK_HASH {
@@ -166,19 +183,55 @@ pub fn build_cache(key: &[u8]) -> Result<RandomXCache, VerifyError> {
         .map_err(|error| VerifyError::RandomX(error.to_string()))
 }
 
-/// A light-mode machine over `cache`, with the recommended flags (never
-/// `FLAG_FULL_MEM`).
-pub fn build_vm(cache: RandomXCache) -> Result<RandomXVM, VerifyError> {
-    RandomXVM::new(RandomXFlag::get_recommended_flags(), Some(cache), None)
+/// A light-mode machine over `cache` for `algorithm`, with the recommended
+/// flags (never `FLAG_FULL_MEM`), plus `FLAG_V2` for `rx/zecnero2`.
+///
+/// `get_recommended_flags` never sets `FLAG_V2`, so RandomX v2 has to be asked
+/// for: a VM without it computes RandomX v1.
+pub fn build_vm(algorithm: Algorithm, cache: RandomXCache) -> Result<RandomXVM, VerifyError> {
+    let mut flags = RandomXFlag::get_recommended_flags();
+    if algorithm == Algorithm::V2 {
+        flags |= RandomXFlag::FLAG_V2;
+    }
+
+    RandomXVM::new(flags, Some(cache), None)
         .map_err(|error| VerifyError::RandomX(error.to_string()))
 }
 
-/// The light-mode machine for `key`, over a cache of its own.
-fn build_machine(key: &[u8; 32]) -> Result<RandomXVM, VerifyError> {
-    build_vm(build_cache(key)?)
+/// The light-mode machine for `algorithm` and `key`, over a cache of its own.
+///
+/// The cache is version-independent, but the bridge keeps a single machine, so
+/// a change of algorithm at NU2 rebuilds the cache with the machine. It is
+/// paid once at the upgrade (and after a reorganization below it), never per
+/// share.
+fn build_machine((algorithm, key): &(Algorithm, [u8; 32])) -> Result<RandomXVM, VerifyError> {
+    build_vm(*algorithm, build_cache(key)?)
 }
 
-/// Hashes `input` with `vm`.
+/// The proof-of-work value of `input` computed with `vm` under `algorithm`:
+/// the RandomX hash under `rx/zecnero`, its commitment `BLAKE2b-256(input ||
+/// hash)` under `rx/zecnero2` (specification section 5.4.1, NU2).
+///
+/// The commitment is what `vm` must have `FLAG_V2` to compute; a v1 `vm` would
+/// be refused by the library.
+pub fn pow_value(
+    algorithm: Algorithm,
+    vm: &RandomXVM,
+    input: &[u8],
+) -> Result<[u8; 32], VerifyError> {
+    match algorithm {
+        Algorithm::V1 => hash(vm, input),
+        Algorithm::V2 => {
+            let (_, commitment) = vm
+                .calculate_hash_and_commitment(input)
+                .map_err(|error| VerifyError::RandomX(error.to_string()))?;
+
+            Ok(commitment)
+        }
+    }
+}
+
+/// Hashes `input` with `vm` (RandomX v1).
 pub fn hash(vm: &RandomXVM, input: &[u8]) -> Result<[u8; 32], VerifyError> {
     let hash = vm
         .calculate_hash(input)
@@ -191,20 +244,21 @@ pub fn hash(vm: &RandomXVM, input: &[u8]) -> Result<[u8; 32], VerifyError> {
 /// A value built for the most recent key only.
 ///
 /// Entries are found by key, so a key a reorganization brings back is built
-/// again.
-struct LatestKey<T> {
-    entry: Option<([u8; 32], T)>,
+/// again. The key is `(Algorithm, [u8; 32])` in use, so a change of algorithm
+/// at NU2 builds a new value too.
+struct LatestKey<K, T> {
+    entry: Option<(K, T)>,
 }
 
-impl<T> Default for LatestKey<T> {
+impl<K, T> Default for LatestKey<K, T> {
     fn default() -> Self {
         Self { entry: None }
     }
 }
 
-impl<T> LatestKey<T> {
+impl<K: Copy + Eq, T> LatestKey<K, T> {
     /// The value for `key`, if it is the one built.
-    fn get(&self, key: &[u8; 32]) -> Option<&T> {
+    fn get(&self, key: &K) -> Option<&T> {
         self.entry
             .as_ref()
             .filter(|(built, _)| built == key)
@@ -214,8 +268,8 @@ impl<T> LatestKey<T> {
     /// The value for `key`, built if another key's, or none, is there.
     fn get_or_try_insert_with<E>(
         &mut self,
-        key: &[u8; 32],
-        build: impl FnOnce(&[u8; 32]) -> Result<T, E>,
+        key: &K,
+        build: impl FnOnce(&K) -> Result<T, E>,
     ) -> Result<&mut T, E> {
         if self.get(key).is_none() {
             // The old value goes before the new one is built: a RandomX cache

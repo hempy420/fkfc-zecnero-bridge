@@ -167,3 +167,44 @@ fn the_seed_fields_are_read_when_the_node_has_them() {
     assert_eq!(template.seed_hash, Some(SeedHash([0xff; 32])));
     assert_eq!(template.seed_height, Some(seed_height(template.height)));
 }
+
+#[test]
+fn a_template_without_algo_is_rx_zecnero() {
+    // A node that predates NU2 sends no `algo`: its work is RandomX v1.
+    let template = template();
+    assert_eq!(template.algo, None);
+    assert_eq!(template.algorithm(), Ok(Algorithm::V1));
+}
+
+#[test]
+fn the_template_s_algo_is_read_as_the_node_sends_it() {
+    for (name, algorithm) in [
+        ("rx/zecnero", Algorithm::V1),
+        ("rx/zecnero2", Algorithm::V2),
+    ] {
+        let mut json: serde_json::Value = serde_json::from_str(TEMPLATE_JSON).unwrap();
+        json["algo"] = name.into();
+        let template: BlockTemplate = serde_json::from_value(json).unwrap();
+
+        assert_eq!(template.algo.as_deref(), Some(name));
+        assert_eq!(template.algorithm(), Ok(algorithm));
+        assert!(
+            crate::job::header::check_template(&template, crate::config::Network::Mainnet).is_ok()
+        );
+    }
+}
+
+#[test]
+fn a_template_with_an_algo_the_bridge_does_not_know_is_refused() {
+    let mut json: serde_json::Value = serde_json::from_str(TEMPLATE_JSON).unwrap();
+    json["algo"] = "rx/zecnero3".into();
+    let template: BlockTemplate = serde_json::from_value(json).unwrap();
+
+    assert_eq!(template.algorithm(), Err("rx/zecnero3".to_string()));
+    let error =
+        crate::job::header::check_template(&template, crate::config::Network::Mainnet).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the template's algo \"rx/zecnero3\" is not rx/zecnero or rx/zecnero2: update the bridge"
+    );
+}

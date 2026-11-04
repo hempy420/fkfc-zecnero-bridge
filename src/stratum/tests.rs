@@ -37,7 +37,7 @@ fn a_login_without_a_rig_id_still_parses() {
 fn a_job_is_a_notification_with_no_identifier() {
     let job = JobParams {
         job_id: "0000000000000001".to_string(),
-        algo: ALGORITHM,
+        algo: Algorithm::V1.name(),
         blob: "ab".repeat(140),
         target: "0000000000100000".to_string(),
         seed_hash: "cd".repeat(32),
@@ -71,7 +71,7 @@ fn a_job_is_a_notification_with_no_identifier() {
 fn a_login_reply_carries_the_session_id_and_the_first_job() {
     let job = JobParams {
         job_id: "1".to_string(),
-        algo: ALGORITHM,
+        algo: Algorithm::V1.name(),
         blob: "00".repeat(140),
         target: "0000000000100000".to_string(),
         seed_hash: "00".repeat(32),
@@ -118,6 +118,67 @@ fn a_submit_is_parsed_with_and_without_the_algorithm() {
 
     let params: SubmitParams = serde_json::from_value(request.params).unwrap();
 
+    assert_eq!(params.algo, None);
+    assert_eq!(params.commitment, None);
+}
+
+#[test]
+fn an_rx_zecnero2_submit_carries_the_commitment_as_result_and_the_hash_beside_it() {
+    // XMRig's rx/zecnero2 submit: `result` is the commitment, compared with the
+    // target, and `commitment` is the RandomX v2 hash, as for Monero's rx/2.
+    let request: Request = serde_json::from_str(
+        r#"{"id":8,"jsonrpc":"2.0","method":"submit","params":{"id":"abcd","job_id":"1","nonce":"01000000","result":"bc706607a849f329dc38fe4279ef62c1bafaa46a1aac3b6aeceb3b100bc1f30b","commitment":"2edbf5f4b3ab9dae56600a72ab3b2177ff1816044e98a669b098459189460e67","algo":"rx/zecnero2"}}"#,
+    )
+    .unwrap();
+
+    let params: SubmitParams = serde_json::from_value(request.params).unwrap();
+
+    assert_eq!(params.algo.as_deref(), Some("rx/zecnero2"));
+    assert_eq!(
+        params.commitment.as_deref(),
+        Some("2edbf5f4b3ab9dae56600a72ab3b2177ff1816044e98a669b098459189460e67")
+    );
+    assert_eq!(
+        Algorithm::from_name(params.algo.as_deref().unwrap()),
+        Some(Algorithm::V2)
+    );
+}
+
+#[test]
+fn the_algorithm_names_are_the_miner_s() {
+    assert_eq!(Algorithm::V1.name(), "rx/zecnero");
+    assert_eq!(Algorithm::V2.name(), "rx/zecnero2");
+    assert_eq!(Algorithm::default(), Algorithm::V1);
+    assert_eq!(Algorithm::from_name("rx/zecnero"), Some(Algorithm::V1));
+    assert_eq!(Algorithm::from_name("rx/zecnero2"), Some(Algorithm::V2));
+    assert_eq!(Algorithm::from_name("rx/0"), None);
+    assert_eq!(Algorithm::from_name("rx/2"), None);
+    assert_eq!(Algorithm::V1.result_name(), "hash");
+    assert_eq!(Algorithm::V2.result_name(), "commitment");
+}
+
+#[test]
+fn a_login_s_algorithm_list_is_read_and_anything_else_is_ignored() {
+    let params: LoginParams = serde_json::from_value(
+        json!({"login": "x", "pass": "x", "agent": "XMRig/6.26.0", "algo": ["rx/zecnero", "rx/zecnero2"]}),
+    )
+    .unwrap();
+
+    assert_eq!(
+        params.algo.as_deref(),
+        Some(["rx/zecnero".to_string(), "rx/zecnero2".to_string()].as_slice())
+    );
+    assert_eq!(params.lists(Algorithm::V1), Some(true));
+    assert_eq!(params.lists(Algorithm::V2), Some(true));
+
+    // A login that is not a list of algorithms leaves the rest readable and
+    // says nothing about what the miner can mine.
+    let params: LoginParams =
+        serde_json::from_value(json!({"login": "x", "agent": "a", "algo": "rx/zecnero"})).unwrap();
+    assert_eq!(params.algo, None);
+    assert_eq!(params.lists(Algorithm::V1), None);
+
+    let params: LoginParams = serde_json::from_value(json!({"login": "x"})).unwrap();
     assert_eq!(params.algo, None);
 }
 
@@ -202,6 +263,7 @@ fn an_issued_job_has_a_zero_miner_nonce_and_the_session_s_extra_nonce() {
     let template = template();
     let network_target = header::check_template(&template, Network::Mainnet).unwrap();
     let work = Arc::new(Work {
+        algorithm: Algorithm::V1,
         template: Arc::new(template),
         seed_hash: [0x22; 32],
         network_target,
@@ -213,7 +275,7 @@ fn an_issued_job_has_a_zero_miner_nonce_and_the_session_s_extra_nonce() {
     let mut session = Session::new();
     let job = session.issue_job(&work, &store).unwrap();
 
-    assert_eq!(job.algo, ALGORITHM);
+    assert_eq!(job.algo, Algorithm::V1.name());
     assert_eq!(job.height, work.template.height);
     assert_eq!(job.seed_hash, hex::encode([0x22; 32]));
     assert_eq!(job.target, "0000000000100000");
@@ -282,6 +344,7 @@ fn server_configured(
     let template = template();
     let network_target = header::check_template(&template, Network::Mainnet).unwrap();
     let work = Arc::new(Work {
+        algorithm: Algorithm::V1,
         template: Arc::new(template),
         seed_hash: [0x22; 32],
         network_target,
@@ -362,7 +425,8 @@ async fn forty_logins_on_one_connection_leave_another_miner_s_job_good() {
     let nonce = [5u8, 0, 0, 0];
     let mut input = hex::decode(theirs["blob"].as_str().unwrap()).unwrap();
     input[108..112].copy_from_slice(&nonce);
-    let vm = crate::pow::build_vm(crate::pow::build_cache(&[0x22; 32]).unwrap()).unwrap();
+    let vm =
+        crate::pow::build_vm(Algorithm::V1, crate::pow::build_cache(&[0x22; 32]).unwrap()).unwrap();
     let hash = crate::pow::hash(&vm, &input).unwrap();
 
     let submit_request: Request = serde_json::from_value(json!({
@@ -436,7 +500,8 @@ async fn send_params(server: &Server, session: &mut Session, params: Value) -> S
 fn job_hash(job: &Value, nonce: u8) -> [u8; 32] {
     let mut input = hex::decode(job["blob"].as_str().unwrap()).unwrap();
     input[108..112].copy_from_slice(&[nonce, 0, 0, 0]);
-    let vm = crate::pow::build_vm(crate::pow::build_cache(&[0x22; 32]).unwrap()).unwrap();
+    let vm =
+        crate::pow::build_vm(Algorithm::V1, crate::pow::build_cache(&[0x22; 32]).unwrap()).unwrap();
 
     crate::pow::hash(&vm, &input).unwrap()
 }
@@ -1037,5 +1102,48 @@ fn bad_shares_add_up_across_one_connection_at_a_time_and_old_entries_are_pruned(
         peers.tracked(),
         1,
         "only the address with a connection is kept"
+    );
+}
+
+#[tokio::test]
+async fn a_share_for_the_other_algorithm_neither_counts_nor_resets_an_address_s_bad_shares() {
+    let (server, _work_tx) = server_configured(|config| config.ban_after_bad_shares = 3);
+    let mut miner = Session::new();
+    let job = logged_in(&server, &mut miner, login_request(1));
+
+    // A name the bridge does not serve is an unreadable share, counted by the
+    // connection and by its address.
+    for nonce in 1..=2 {
+        let reply = send(&server, &mut miner, &job, nonce, [0; 32], Some("rx/0")).await;
+        assert_eq!(reply, "Unauthenticated");
+    }
+
+    // The job is rx/zecnero's. A share named for rx/zecnero2 is refused before
+    // it is hashed or its nonce is recorded, so it costs the bridge no more
+    // than a late share and, like one, counts toward neither limit.
+    for nonce in 3..=12 {
+        let reply = send(
+            &server,
+            &mut miner,
+            &job,
+            nonce,
+            [0; 32],
+            Some("rx/zecnero2"),
+        )
+        .await;
+        assert_eq!(reply, "Wrong algorithm");
+        assert!(!miner.closing);
+    }
+
+    assert_eq!(miner.bad_shares, 2);
+
+    // The address's third bad share bans it, short of the five in a row that
+    // close a connection on their own.
+    let reply = send(&server, &mut miner, &job, 13, [0; 32], Some("rx/0")).await;
+    assert_eq!(reply, "Unauthenticated");
+    assert!(miner.closing);
+    assert_eq!(
+        server.peers.admit(miner.addr, Instant::now()),
+        Err(Rejection::Banned)
     );
 }

@@ -79,6 +79,10 @@ pub enum AssemblyError {
     #[error("job blob bytes {NONCE_OFFSET}..{EXTRA_NONCE_OFFSET} are {0}, which must be zero")]
     NonZeroMinerNonce(String),
 
+    /// The template's `algo` is not an algorithm the bridge can serve.
+    #[error("the template's algo {0:?} is not rx/zecnero or rx/zecnero2: update the bridge")]
+    UnknownAlgorithm(String),
+
     /// The assembled block is larger than the node will accept.
     #[error("the assembled block is {size} bytes, over the template's limit of {limit}")]
     BlockTooLarge {
@@ -182,11 +186,17 @@ pub fn n_time(template: &BlockTemplate) -> Result<u32, AssemblyError> {
 ///
 /// Both checks are cheap and catch a class of bug that is otherwise invisible
 /// until the node rejects a mined block: a merkle root or a target that does
-/// not describe the template it arrived in.
+/// not describe the template it arrived in. A template whose `algo` the
+/// bridge does not know is refused too: its work could not be served under
+/// the right algorithm.
 ///
 /// `network` is the configured one rather than anything the template says, so
 /// that a node cannot widen the proof-of-work limit it is held to.
 pub fn check_template(template: &BlockTemplate, network: Network) -> Result<U256, AssemblyError> {
+    template
+        .algorithm()
+        .map_err(AssemblyError::UnknownAlgorithm)?;
+
     let computed = merkle_root(&transaction_ids(template));
     let claimed = template.default_roots.merkle_root.internal_order();
 

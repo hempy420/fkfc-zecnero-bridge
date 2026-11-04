@@ -31,6 +31,7 @@ use zecnero_bridge::config::{Config, MiningConfig, Network, NodeConfig, StratumC
 use zecnero_bridge::error::BridgeError;
 use zecnero_bridge::node::NodeClient;
 use zecnero_bridge::pow::{build_cache, build_vm, hash};
+use zecnero_bridge::stratum::messages::Algorithm;
 
 /// A Regtest address (Regtest shares the Testnet's encodings). Its key was
 /// discarded: Regtest coins are worth nothing.
@@ -247,9 +248,11 @@ async fn the_bridge_detects_regtest_checks_a_template_and_mines_a_block() {
     let (session, job) = miner.login().await;
     let job_id = job["job_id"].as_str().unwrap().to_string();
     let mut input = hex::decode(job["blob"].as_str().unwrap()).unwrap();
-    let vm =
-        build_vm(build_cache(&hex::decode(job["seed_hash"].as_str().unwrap()).unwrap()).unwrap())
-            .unwrap();
+    let vm = build_vm(
+        Algorithm::V1,
+        build_cache(&hex::decode(job["seed_hash"].as_str().unwrap()).unwrap()).unwrap(),
+    )
+    .unwrap();
 
     let mut mined = false;
 
@@ -269,6 +272,12 @@ async fn the_bridge_detects_regtest_checks_a_template_and_mines_a_block() {
                 }),
             )
             .await;
+
+        // A hash that misses the target is answered as a low-difficulty
+        // share, which is not a bad share, so the next nonce is tried.
+        if reply["error"]["message"] == "Low difficulty share" {
+            continue;
+        }
         assert!(reply["error"].is_null(), "{reply}");
 
         // Give the node a moment to verify and commit the block.
