@@ -131,6 +131,6 @@ Website: [zecnero.org](https://zecnero.org).
 
 ## License
 
-Licensed under either the Apache License 2.0 or the MIT license, at your option, matching zecnerod. This is the `license` field in `Cargo.toml`.
+Licensed under either the Apache License 2.0 ([`LICENSE-APACHE`](LICENSE-APACHE)) or the MIT license ([`LICENSE-MIT`](LICENSE-MIT)), at your option, matching zecnerod. This is the `license` field in `Cargo.toml`.
 
 Report security issues privately to **zecnero@proton.me** before posting anywhere public.
