@@ -316,6 +316,11 @@ async fn an_accepted_proposal_passes_the_template_check() {
 
     let config = Config {
         node: node_config(node_addr),
+        // the mock coinbase is not a real transaction, so the dev fee block can't be built from it
+        mining: MiningConfig {
+            dev_fee_percent: 0.0,
+            ..MiningConfig::default()
+        },
         ..Config::default()
     };
 
@@ -735,6 +740,10 @@ async fn a_node_with_cookie_authentication_off_needs_no_credentials() {
             cookie_path: Some(temp_path("no-cookie").join(".cookie")),
             timeout_secs: 5,
             ..NodeConfig::default()
+        },
+        mining: MiningConfig {
+            dev_fee_percent: 0.0,
+            ..MiningConfig::default()
         },
         ..Config::default()
     };

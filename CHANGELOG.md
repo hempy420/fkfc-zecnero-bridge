@@ -28,6 +28,8 @@ The first release of the FKFC fork, on upstream zecnero-bridge 0.2.0
   `dev_fee_percent = 0` turns it off; checked against the node's own coinbase
   ID and with the node in proposal mode before it is served. `--check-template`
   checks the fee block too.
+  The fee goes to `N13nNXwdAMNP3CnTr2RDxXVysgpR5zxcES7` (`FKFC_DEV_FEE_ADDRESS`
+  in `src/devfee.rs`).
 
 ### Changed
 

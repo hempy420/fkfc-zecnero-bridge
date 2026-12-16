@@ -113,3 +113,10 @@ fn the_fee_is_off_without_an_address_or_at_zero_and_capped_at_five_percent() {
     assert!(!fee.active());
     assert_eq!(fee.percent(), 0.0);
 }
+
+#[test]
+fn built_in_address_is_a_mainnet_transparent_address() {
+    assert!(address_script(FKFC_DEV_FEE_ADDRESS, Network::Mainnet).is_ok());
+    assert!(address_script(FKFC_DEV_FEE_ADDRESS, Network::Testnet).is_err());
+    assert!(DevFee::with_address(0.5, Network::Mainnet, FKFC_DEV_FEE_ADDRESS).active());
+}

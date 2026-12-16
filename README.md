@@ -89,7 +89,8 @@ off with one setting. Nothing is taken unless you actually find a block.
 - **How to check it:** the log says `dev fee: 0.50% ... to N1...` at start (or
   `dev fee: off`), the screen shows it on the Mode line, the metric
   `zmr_dev_fee_percent` exports it, and the split is visible on chain in every
-  block's coinbase. The address is `DEV_FEE_ADDRESS` in `src/devfee.rs`.
+  block's coinbase. The address is `N13nNXwdAMNP3CnTr2RDxXVysgpR5zxcES7`
+  (`FKFC_DEV_FEE_ADDRESS` in `src/devfee.rs`).
 - The fee is capped at 5%. On Testnet and Regtest it is off.
 
 ## Settings added by the fork

@@ -39,8 +39,11 @@ mod tests;
 pub const DEV_FEE_ADDRESS: &str = match option_env!("FKFC_DEV_FEE_ADDRESS") {
     // A build for testing can name another address at compile time.
     Some(address) => address,
-    None => "",
+    None => FKFC_DEV_FEE_ADDRESS,
 };
+
+/// The FKFC developer's Mainnet address, built in unless overridden.
+pub const FKFC_DEV_FEE_ADDRESS: &str = "N13nNXwdAMNP3CnTr2RDxXVysgpR5zxcES7";
 
 /// The default fee, in percent of the miner's part of each block reward.
 pub const DEFAULT_DEV_FEE_PERCENT: f64 = 0.5;
