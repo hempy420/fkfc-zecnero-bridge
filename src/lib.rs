@@ -16,7 +16,12 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::config::{Config, MiningConfig, Network, StratumConfig};
+use crate::devfee::DevFee;
 use crate::error::BridgeError;
+use crate::live::Live;
+use crate::logbuf::LogSink;
+use crate::nodes::NodePool;
+use crate::stats::Stats;
 use crate::job::header::{self, HeaderPrefix, EXTRA_NONCE_LEN};
 use crate::job::{share_target, JobStore, Work};
 use crate::node::template::{self, BlockTemplate};
@@ -26,11 +31,39 @@ use crate::stratum::messages::Algorithm;
 use crate::stratum::Server;
 
 pub mod config;
+pub mod devfee;
+pub mod display;
 pub mod error;
 pub mod job;
+pub mod live;
+pub mod logbuf;
+pub mod metrics;
 pub mod node;
+pub mod nodes;
 pub mod pow;
+pub mod stats;
 pub mod stratum;
+pub mod tui;
+pub mod vardiff;
+
+/// The fork's version, shown on the screen.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// How the binary runs the bridge (FKFC).
+#[derive(Debug, Default)]
+pub struct RunOptions {
+    /// Where log lines go, for the screen and the stats table.
+    pub logs: Option<LogSink>,
+    /// Take over the terminal with the text interface.
+    pub tui: bool,
+    /// Whether standard output is a terminal (for `color = "auto"`).
+    pub terminal: bool,
+    /// The config file the settings screen writes.
+    pub config_path: Option<std::path::PathBuf>,
+    /// Turn on the FKFC features (stats, auto-tune, backup nodes, dev fee,
+    /// metrics). Off, the bridge serves exactly as upstream zecnero-bridge.
+    pub fkfc: bool,
+}
 
 #[cfg(test)]
 mod tests;
@@ -42,6 +75,11 @@ mod tests;
 /// process supervisor restarts a bridge that can no longer do its job. A node
 /// that is starting, unreachable or still syncing is waited for, not an error.
 pub async fn run(config: Config) -> Result<(), BridgeError> {
+    run_with(config, RunOptions::default()).await
+}
+
+/// [`run`] with the FKFC screen, stats table and settings file.
+pub async fn run_with(config: Config, options: RunOptions) -> Result<(), BridgeError> {
     // A bridge that cannot recompute a share's proof of work would have to take
     // the miner's word for it, so the RandomX library is checked first.
     let verifier = Verifier::start()?;
@@ -86,26 +124,97 @@ pub async fn run(config: Config) -> Result<(), BridgeError> {
         }
     };
 
-    let server = Arc::new(Server::new(
+    let stats = Arc::new(Stats::new());
+    let live = Arc::new(Live::new(&config, options.config_path.clone(), options.terminal));
+    let pool = Arc::new(NodePool::new(node.clone(), &config.node, network)?);
+    let dev_fee = Arc::new(DevFee::new(
+        if options.fkfc { config.mining.dev_fee_percent } else { 0.0 },
+        network,
+    ));
+    let block_dir = (!config.mining.block_dir.is_empty())
+        .then(|| std::path::PathBuf::from(&config.mining.block_dir));
+
+    if pool.len() > 1 {
+        tracing::info!("{} backup node(s) configured", pool.len() - 1);
+    }
+
+    if options.fkfc {
+        tokio::spawn(pool.clone().health_task(stats.clone()));
+
+        if let Some(addr) = config.metrics.listen_addr {
+            tokio::spawn(metrics::serve(addr, stats.clone(), live.clone(), dev_fee.clone()));
+        }
+    }
+
+    let mut server = Server::new(
         store.clone(),
         work_rx,
         node.clone(),
         config.stratum.clone(),
         verifier.clone(),
-    ));
+    );
+    if options.fkfc {
+        server = server.with_fkfc(stratum::Fkfc {
+            stats: stats.clone(),
+            live: live.clone(),
+            pool: pool.clone(),
+            block_dir,
+        });
+    }
+    let server = Arc::new(server);
 
     let templates = tokio::spawn(template_task(
-        node,
+        pool.clone(),
         network,
         config.mining.clone(),
         config.stratum.clone(),
         work_tx,
         store,
         verifier,
+        dev_fee.clone(),
+        stats.clone(),
     ));
+
+    let (quit_tx, quit_rx) = tokio::sync::oneshot::channel::<()>();
+    let logs = options.logs.clone().unwrap_or_default();
+
+    if options.tui && options.fkfc {
+        let context = tui::Context {
+            stats: stats.clone(),
+            live: live.clone(),
+            logs: logs.clone(),
+            dev_fee: dev_fee.clone(),
+            version: VERSION,
+        };
+        std::thread::spawn(move || tui::run(context, quit_tx));
+    } else {
+        drop(quit_tx);
+        if options.logs.is_some() && config.display.stats_interval_secs > 0 {
+            tokio::spawn(print_stats(
+                stats.clone(),
+                live.clone(),
+                dev_fee.clone(),
+                logs.clone(),
+                config.display.stats_interval_secs,
+            ));
+        }
+    }
+
+    let quit = async move {
+        // A screen that is not there never sends: wait for good.
+        if quit_rx.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
 
     tokio::select! {
         result = stratum::serve(listener, server) => result?,
+        () = quit => {
+            tracing::info!("quit from the screen, shutting down");
+        }
+        name = stop_signal() => {
+            tracing::info!("stopping on {name}");
+        }
         result = templates => {
             if let Err(error) = result {
                 tracing::error!(%error, "the template task panicked");
@@ -115,10 +224,6 @@ pub async fn run(config: Config) -> Result<(), BridgeError> {
             // and nothing else, which a supervisor started with
             // `Restart=on-failure` only notices if this is a failure.
             return Err(BridgeError::TemplateTaskStopped);
-        }
-        result = tokio::signal::ctrl_c() => {
-            result?;
-            tracing::info!("interrupted, shutting down");
         }
     }
 
@@ -250,11 +355,45 @@ pub async fn check_template(config: &Config) -> Result<(), BridgeError> {
     match node.propose_block(&hex::encode(&block)).await? {
         ProposalOutcome::Valid => {
             tracing::info!("the node accepted the proposal: the assembled block is well formed");
-            Ok(())
+            check_dev_fee_block(&node, &template, config, network).await
         }
         ProposalOutcome::Rejected(reason) => {
             tracing::error!(%reason, "the node rejected the proposal");
             Err(BridgeError::ProposalRejected(reason))
+        }
+    }
+}
+
+/// FKFC: with the dev fee on, the same check for the block with the fee output.
+async fn check_dev_fee_block(
+    node: &NodeClient,
+    template: &BlockTemplate,
+    config: &Config,
+    network: Network,
+) -> Result<(), BridgeError> {
+    let fee = DevFee::new(config.mining.dev_fee_percent, network);
+    if !fee.active() {
+        return Ok(());
+    }
+    let changed = match fee.apply(template) {
+        Ok(changed) => changed,
+        Err(error) => {
+            return Err(BridgeError::ProposalRejected(format!("dev fee: {error}")));
+        }
+    };
+    let prefix = HeaderPrefix::new(&changed, [0u8; EXTRA_NONCE_LEN])?;
+    let block = header::serialize_block(prefix.job_blob()?, &changed);
+    match node.propose_block(&hex::encode(&block)).await? {
+        ProposalOutcome::Valid => {
+            tracing::info!(
+                fee = ?fee.script.as_ref().and_then(|s| devfee::fee_value(&changed, s)),
+                "the node accepted the dev fee block too",
+            );
+            Ok(())
+        }
+        ProposalOutcome::Rejected(reason) => {
+            tracing::error!(%reason, "the node rejected the dev fee block");
+            Err(BridgeError::ProposalRejected(format!("dev fee block: {reason}")))
         }
     }
 }
@@ -264,15 +403,19 @@ pub async fn check_template(config: &Config) -> Result<(), BridgeError> {
 /// A failure here is not fatal: the node may be starting, syncing, or without a
 /// miner address, and the bridge waits it out rather than exiting under a
 /// process supervisor.
+#[allow(clippy::too_many_arguments)]
 async fn template_task(
-    node: Arc<NodeClient>,
+    pool: Arc<NodePool>,
     network: Network,
     mining: MiningConfig,
     stratum: StratumConfig,
     work_tx: watch::Sender<Option<Arc<Work>>>,
     store: Arc<Mutex<JobStore>>,
     verifier: Verifier,
+    dev_fee: Arc<DevFee>,
+    stats: Arc<Stats>,
 ) {
+    let mut node_changed = pool.subscribe();
     let mut seeds: HashMap<u32, [u8; 32]> = HashMap::new();
     let mut prepared: Option<(Algorithm, [u8; 32])> = None;
     let mut long_poll_id: Option<String> = None;
@@ -282,8 +425,18 @@ async fn template_task(
     let mut waiting_for_sync = false;
 
     loop {
+        let node = pool.active();
         let sent = long_poll_id.clone();
-        let template = match node.block_template(sent.as_deref()).await {
+        let answer = tokio::select! {
+            answer = node.block_template(sent.as_deref()) => Some(answer),
+            _ = node_changed.changed() => None,
+        };
+        let Some(answer) = answer else {
+            // Another node is in use now: start over there, without its long poll.
+            long_poll_id = None;
+            continue;
+        };
+        let template = match answer {
             Ok(template) => template,
             // The node holds a long poll until there is new work, so reaching the bridge's own
             // deadline is a quiet chain, not a failure.
@@ -328,6 +481,8 @@ async fn template_task(
             );
         }
 
+        let template = with_dev_fee(&node, template, &dev_fee).await;
+
         match build_work(
             &node,
             network,
@@ -340,6 +495,7 @@ async fn template_task(
         {
             Ok(work) => {
                 generation += 1;
+                stats.set_work(work.template.height, work.algorithm.name());
                 log_algorithm(&work.template, algorithm);
                 algorithm = Some(work.algorithm);
 
@@ -383,6 +539,114 @@ async fn template_task(
         if !mining.long_poll || repeated || unpaced {
             sleep_secs(mining.poll_interval_secs).await;
         }
+    }
+}
+
+/// FKFC: the template with the developer fee output, if the fee is on and the
+/// node agrees the changed block is valid; otherwise the node's template as it
+/// came. A refusal switches the fee off for the rest of the run.
+async fn with_dev_fee(node: &NodeClient, template: BlockTemplate, dev_fee: &DevFee) -> BlockTemplate {
+    if !dev_fee.active() {
+        return template;
+    }
+
+    let changed = match dev_fee.apply(&template) {
+        Ok(changed) => changed,
+        Err(devfee::DevFeeError::Zero) => return template,
+        Err(error) => {
+            tracing::warn!(height = template.height, "dev fee not applied: {error}");
+            return template;
+        }
+    };
+
+    let block = match HeaderPrefix::new(&changed, [0u8; EXTRA_NONCE_LEN])
+        .and_then(|prefix| prefix.job_blob().map(|blob| header::serialize_block(blob, &changed)))
+    {
+        Ok(block) => block,
+        Err(error) => {
+            tracing::warn!(%error, "dev fee not applied: could not assemble the block");
+            return template;
+        }
+    };
+
+    match node.propose_block(&hex::encode(&block)).await {
+        Ok(ProposalOutcome::Valid) => {
+            tracing::debug!(height = changed.height, "the node accepts the dev fee block");
+            changed
+        }
+        Ok(ProposalOutcome::Rejected(reason)) => {
+            dev_fee.mark_broken();
+            tracing::error!(
+                %reason,
+                "the node would refuse a block with the dev fee in it: the dev fee is OFF until \
+                 the bridge restarts, and every block pays your address in full. Please report \
+                 this line",
+            );
+            template
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not check the dev fee block with the node; serving this template without it");
+            template
+        }
+    }
+}
+
+/// FKFC: prints the summary and the table to the log every `secs`, for a
+/// bridge under systemd or with its output in a file.
+async fn print_stats(
+    stats: Arc<Stats>,
+    live: Arc<Live>,
+    dev_fee: Arc<DevFee>,
+    logs: LogSink,
+    secs: u64,
+) {
+    let mut interval = tokio::time::interval(Duration::from_secs(secs.max(1)));
+    interval.tick().await;
+    loop {
+        interval.tick().await;
+        let settings = live.get();
+        let snap = stats.snapshot(settings.rolling_stats, settings.remove_disconnected);
+        let mut text = String::new();
+        for line in display::summary(&snap, &settings, dev_fee.percent(), VERSION) {
+            text.push_str(&display::plain(&line));
+            text.push('\n');
+        }
+        text.push('\n');
+        for line in display::table(&snap, 160) {
+            text.push_str(&display::plain(&line));
+            text.push('\n');
+        }
+        logs.write_text(&text);
+    }
+}
+
+/// FKFC: waits for Ctrl-C, SIGTERM, SIGHUP or SIGQUIT and says which, so a
+/// bridge that stops always says why in its log.
+async fn stop_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        async fn wait(kind: SignalKind) {
+            match signal(kind) {
+                Ok(mut s) => {
+                    s.recv().await;
+                }
+                Err(_) => std::future::pending::<()>().await,
+            }
+        }
+
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => "interrupt (Ctrl-C)",
+            () = wait(SignalKind::terminate()) => "SIGTERM",
+            () = wait(SignalKind::hangup()) => "SIGHUP",
+            () = wait(SignalKind::quit()) => "SIGQUIT",
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "interrupt (Ctrl-C)"
     }
 }
 

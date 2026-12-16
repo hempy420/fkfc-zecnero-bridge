@@ -6,7 +6,7 @@ use std::process::Command;
 
 /// The binary under test.
 fn bridge() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_zecnero-bridge"))
+    Command::new(env!("CARGO_BIN_EXE_fkfc-zecnero-bridge"))
 }
 
 /// A fresh directory for one test.
@@ -30,7 +30,7 @@ fn free_port() -> u16 {
 
 #[test]
 fn generate_prints_the_shipped_config_and_writes_it_with_o() {
-    let shipped = include_str!("../zecnero-bridge.toml");
+    let shipped = include_str!("../fkfc-zecnero-bridge.toml");
 
     let output = bridge().arg("generate").output().unwrap();
     assert!(output.status.success());
@@ -56,7 +56,7 @@ fn check_template_against_a_stopped_node_prints_one_line_and_exits_4() {
     let dir = temp_dir("stopped-node");
     let port = free_port();
     std::fs::write(
-        dir.join("zecnero-bridge.toml"),
+        dir.join("fkfc-zecnero-bridge.toml"),
         format!(
             "network = \"Testnet\"\n\n[node]\nrpc_url = \"http://127.0.0.1:{port}\"\n\
              rpc_user = \"u\"\nrpc_password = \"p\"\n"

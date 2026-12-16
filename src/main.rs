@@ -1,6 +1,6 @@
-//! The `zecnero-bridge` binary.
+//! The `fkfc-zecnero-bridge` binary.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -8,15 +8,16 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 use zecnero_bridge::config::{Config, DEFAULT_CONFIG_FILE, GENERATED_CONFIG};
+use zecnero_bridge::logbuf::LogSink;
 
 /// Serves Zecnero block templates to RandomX miners.
 ///
-/// Runs without a config file: it then reads zecnero-bridge.toml from the
+/// Runs without a config file: it then reads fkfc-zecnero-bridge.toml from the
 /// current directory if there is one, and otherwise uses the defaults.
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct Args {
-    /// The configuration file to read [default: zecnero-bridge.toml, if it exists].
+    /// The configuration file to read [default: fkfc-zecnero-bridge.toml, if it exists].
     #[arg(short, long)]
     config: Option<PathBuf>,
 
@@ -24,6 +25,10 @@ struct Args {
     /// the bridge assembles from it, then exit. Prints one line.
     #[arg(long)]
     check_template: bool,
+
+    /// Do not take over the terminal with the text interface (FKFC).
+    #[arg(long)]
+    no_tui: bool,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -58,9 +63,16 @@ async fn main() -> ExitCode {
             .with_env_filter(filter("warn"))
             .with_writer(std::io::stderr)
             .init();
-    } else {
+    }
+
+    // FKFC: log lines go through the sink, which keeps them for the screen and
+    // the log file, and prints them unless the screen owns the terminal.
+    let logs = LogSink::new();
+    if !args.check_template {
         tracing_subscriber::fmt()
             .with_env_filter(filter("info"))
+            .with_ansi(false)
+            .with_writer(logs.clone())
             .init();
     }
 
@@ -95,7 +107,35 @@ async fn main() -> ExitCode {
         };
     }
 
-    match zecnero_bridge::run(config).await {
+    let terminal = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
+    let tui = config.display.tui && terminal && !args.no_tui;
+
+    if tui && !config.display.log_file.is_empty() {
+        if let Err(error) = logs.open_file(&config.display.log_file) {
+            tracing::warn!(%error, file = %config.display.log_file, "could not open the log file");
+        }
+    }
+
+    let config_path = args
+        .config
+        .clone()
+        .or_else(|| Some(PathBuf::from(DEFAULT_CONFIG_FILE)));
+
+    tracing::info!(
+        "fkfc-zecnero-bridge {} (FKFC fork of zecnero-bridge 0.2.0){}",
+        zecnero_bridge::VERSION,
+        if tui { ", screen on" } else { "" }
+    );
+
+    let options = zecnero_bridge::RunOptions {
+        logs: Some(logs),
+        tui,
+        terminal,
+        config_path,
+        fkfc: true,
+    };
+
+    match zecnero_bridge::run_with(config, options).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!("{error}");
@@ -105,7 +145,7 @@ async fn main() -> ExitCode {
 }
 
 /// Reads the configuration: the file named with `--config`, which must exist,
-/// or `zecnero-bridge.toml` if there is one, or the defaults.
+/// or `fkfc-zecnero-bridge.toml` if there is one, or the defaults.
 fn load_config(path: Option<&Path>) -> Result<Config, zecnero_bridge::config::ConfigError> {
     if let Some(path) = path {
         let config = Config::load(path)?;

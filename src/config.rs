@@ -10,7 +10,7 @@ use thiserror::Error;
 mod tests;
 
 /// The file the bridge reads when no `--config` is given.
-pub const DEFAULT_CONFIG_FILE: &str = "zecnero-bridge.toml";
+pub const DEFAULT_CONFIG_FILE: &str = "fkfc-zecnero-bridge.toml";
 
 /// The configuration `zecnero-bridge generate` prints: every field, its
 /// default, and what it does.
@@ -18,7 +18,7 @@ pub const DEFAULT_CONFIG_FILE: &str = "zecnero-bridge.toml";
 /// It is the example file shipped in the repository, so the two cannot drift
 /// apart, and a test holds it to [`Config::default`].
 pub const GENERATED_CONFIG: &str =
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/zecnero-bridge.toml"));
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/fkfc-zecnero-bridge.toml"));
 
 /// A configuration file that could not be used.
 #[derive(Debug, Error)]
@@ -98,7 +98,7 @@ impl<'de> Deserialize<'de> for Ignored {
 }
 
 /// The bridge's configuration.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// A top-level `network`, which is accepted and ignored: the network comes
@@ -114,6 +114,12 @@ pub struct Config {
 
     /// How to serve miners.
     pub stratum: StratumConfig,
+
+    /// The screen and the stats table (FKFC).
+    pub display: DisplayConfig,
+
+    /// The Prometheus metrics endpoint (FKFC).
+    pub metrics: MetricsConfig,
 }
 
 impl Config {
@@ -225,24 +231,30 @@ pub struct NodeConfig {
     /// deadline than that fires on every quiet stretch, which costs nothing but looks like a
     /// failure, so the default outlasts it.
     pub long_poll_timeout_secs: u64,
+
+    /// More nodes, tried in order when the main one is down or not synced
+    /// (FKFC). Each uses the main node's login unless its URL carries one,
+    /// `http://user:password@host:port`.
+    pub backup_urls: Vec<String>,
 }
 
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
             network: None,
-            rpc_url: "http://127.0.0.1:18732".to_string(),
+            rpc_url: "http://127.0.0.1:8732".to_string(),
             cookie_path: None,
             rpc_user: None,
             rpc_password: None,
             timeout_secs: 10,
             long_poll_timeout_secs: 3600,
+            backup_urls: Vec::new(),
         }
     }
 }
 
 /// How to ask the node for work.
-#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct MiningConfig {
     /// Whether to pass `longpollid` back to the node, so that it answers as
@@ -255,6 +267,16 @@ pub struct MiningConfig {
 
     /// How long to wait after a failed call before asking again.
     pub retry_interval_secs: u64,
+
+    /// The FKFC developer fee, percent of the miner's block reward, 0 = off.
+    pub dev_fee_percent: f64,
+
+    /// Give miners the network target, so they send only blocks (FKFC).
+    pub solo_difficulty: bool,
+
+    /// Where blocks the node refused are saved, as hex, for inspection
+    /// (FKFC). Empty = not saved.
+    pub block_dir: String,
 }
 
 impl Default for MiningConfig {
@@ -263,6 +285,9 @@ impl Default for MiningConfig {
             long_poll: true,
             poll_interval_secs: 10,
             retry_interval_secs: 5,
+            dev_fee_percent: crate::devfee::DEFAULT_DEV_FEE_PERCENT,
+            solo_difficulty: false,
+            block_dir: "blocks".to_string(),
         }
     }
 }
@@ -280,7 +305,7 @@ pub const MIN_JOBS_PER_CONNECTION: usize = 2;
 pub const DEFAULT_MAX_NONCES_PER_JOB: usize = 100_000;
 
 /// How to serve miners.
-#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct StratumConfig {
     /// Where to listen for miners.
@@ -347,6 +372,21 @@ pub struct StratumConfig {
     /// The most nonces one job records before it takes no more
     /// ([`DEFAULT_MAX_NONCES_PER_JOB`]). At least one is always taken.
     pub max_nonces_per_job: usize,
+
+    /// Adjust each miner's share difficulty to [`Self::shares_per_minute`]
+    /// (FKFC). Off, or with `share_difficulty` set, every miner gets the fixed
+    /// difficulty.
+    pub var_diff: bool,
+
+    /// How many shares a minute auto-tune aims for, per connection.
+    pub shares_per_minute: f64,
+
+    /// The difficulty a new rig starts at. A rig that reconnects starts at the
+    /// one it had.
+    pub start_share_difficulty: u64,
+
+    /// The lowest difficulty auto-tune goes to.
+    pub min_share_difficulty: u64,
 }
 
 impl Default for StratumConfig {
@@ -363,6 +403,10 @@ impl Default for StratumConfig {
             ban_after_bad_shares: 20,
             ban_secs: 600,
             max_nonces_per_job: DEFAULT_MAX_NONCES_PER_JOB,
+            var_diff: true,
+            shares_per_minute: 6.0,
+            start_share_difficulty: 100_000,
+            min_share_difficulty: 1_000,
         }
     }
 }
@@ -384,4 +428,49 @@ impl StratumConfig {
             per_connection,
         )
     }
+}
+
+/// The screen and the stats table (FKFC).
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DisplayConfig {
+    /// Full-screen text interface when started in a terminal.
+    pub tui: bool,
+
+    /// Colours: "auto", "true" or "false".
+    pub color: String,
+
+    /// Seconds between stats tables in the log when there is no screen.
+    pub stats_interval_secs: u64,
+
+    /// Share counts cover the last 24 h instead of since the start.
+    pub rolling_stats: bool,
+
+    /// Drop a rig from the table as soon as it disconnects.
+    pub remove_disconnected: bool,
+
+    /// The log file while the screen is up (it gets every line either way).
+    /// Empty = no file.
+    pub log_file: String,
+}
+
+impl Default for DisplayConfig {
+    fn default() -> Self {
+        Self {
+            tui: true,
+            color: "auto".to_string(),
+            stats_interval_secs: 10,
+            rolling_stats: false,
+            remove_disconnected: false,
+            log_file: "fkfc-zecnero-bridge.log".to_string(),
+        }
+    }
+}
+
+/// The Prometheus metrics endpoint (FKFC).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct MetricsConfig {
+    /// Where to serve `/metrics`. Unset = off.
+    pub listen_addr: Option<SocketAddr>,
 }

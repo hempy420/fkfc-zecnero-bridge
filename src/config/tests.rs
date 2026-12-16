@@ -3,7 +3,7 @@
 use super::*;
 
 /// The example configuration shipped with the bridge.
-const EXAMPLE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/zecnero-bridge.toml"));
+const EXAMPLE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/fkfc-zecnero-bridge.toml"));
 
 #[test]
 fn the_generated_config_is_the_example_file_and_the_defaults() {
@@ -30,11 +30,12 @@ fn the_example_file_is_the_default_configuration() {
 }
 
 #[test]
-fn the_defaults_are_the_testnet_ones() {
+fn the_defaults_are_the_mainnet_ones() {
     let config = Config::default();
 
-    // Specification section 5.13: Testnet RPC is 18732.
-    assert_eq!(config.node.rpc_url, "http://127.0.0.1:18732");
+    // Specification section 5.13: Mainnet RPC is 8732 (the FKFC fork's default,
+    // as Mainnet is live).
+    assert_eq!(config.node.rpc_url, "http://127.0.0.1:8732");
     assert_eq!(config.stratum.listen_addr.to_string(), "127.0.0.1:3333");
     assert!(config.mining.long_poll);
     assert_eq!(config.stratum.share_difficulty, None);
@@ -64,7 +65,7 @@ fn a_top_level_network_is_accepted_and_ignored() {
         network = "Testnet"
 
         [node]
-        rpc_url = "http://127.0.0.1:18732"
+        rpc_url = "http://127.0.0.1:8732"
         "#,
     )
     .unwrap();
@@ -101,6 +102,7 @@ fn the_generated_config_names_every_field() {
         ("node", "rpc_user"),
         ("node", "rpc_password"),
         ("stratum", "share_difficulty"),
+        ("metrics", "listen_addr"),
     ];
 
     for (section, key) in optional {

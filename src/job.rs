@@ -179,6 +179,9 @@ struct Job {
     /// miner nonce.
     prefix: HeaderPrefix,
 
+    /// The share target this job was issued at (FKFC: per connection).
+    share_target: U256,
+
     /// The miner nonces already submitted for this job.
     submitted: HashSet<[u8; MINER_NONCE_LEN]>,
 }
@@ -215,6 +218,20 @@ impl JobStore {
     /// oldest. With the limits of `job_limits` and every closed connection's
     /// jobs dropped, the overall limit is never what removes a job.
     pub fn insert(&mut self, owner: &str, work: Arc<Work>, prefix: HeaderPrefix) -> String {
+        let share_target = work.share_target;
+        self.insert_with_target(owner, work, prefix, share_target)
+    }
+
+    /// [`Self::insert`] at a share target of the caller's (FKFC auto-tune). A
+    /// target harder than the network's is raised to it.
+    pub fn insert_with_target(
+        &mut self,
+        owner: &str,
+        work: Arc<Work>,
+        prefix: HeaderPrefix,
+        share_target: U256,
+    ) -> String {
+        let share_target = std::cmp::max(share_target, work.network_target);
         self.next_id += 1;
         let id = format!("{:016x}", self.next_id);
 
@@ -229,6 +246,7 @@ impl JobStore {
             owner: owner.to_string(),
             work,
             prefix,
+            share_target,
             submitted: HashSet::new(),
         });
 
@@ -330,7 +348,7 @@ impl JobStore {
         // The miner's own hash first: a share that does not even claim the
         // target costs no hash and leaves no nonce behind, so a stream of junk
         // shares cannot grow the set.
-        if !target::hash_meets_target(&result, job.work.share_target) {
+        if !target::hash_meets_target(&result, job.share_target) {
             return Err(ShareError::LowDifficulty);
         }
 
@@ -349,6 +367,7 @@ impl JobStore {
         Ok(Claim {
             work: job.work.clone(),
             pow_input: job.prefix.with_miner_nonce(nonce),
+            share_target: job.share_target,
             result,
         })
     }
@@ -364,6 +383,9 @@ pub struct Claim {
     /// The proof-of-work input the miner hashed: its job's prefix with the
     /// share's nonce.
     pub pow_input: [u8; POW_INPUT_LEN],
+
+    /// The share target of the job the share is for.
+    pub share_target: U256,
 
     /// The value the miner says meets the target: the RandomX hash under
     /// `rx/zecnero`, its commitment under `rx/zecnero2`
@@ -384,7 +406,7 @@ impl Claim {
             return Err(ShareError::InvalidShare);
         }
 
-        if !target::hash_meets_target(computed, self.work.share_target) {
+        if !target::hash_meets_target(computed, self.share_target) {
             return Err(ShareError::LowDifficulty);
         }
 

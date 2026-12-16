@@ -1,9 +1,39 @@
 # CHANGELOG
 
-All notable changes to zecnero-bridge are documented in this file.
+All notable changes to fkfc-zecnero-bridge (and, below its first entry, to
+upstream zecnero-bridge) are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
+
+## fkfc-zecnero-bridge [0.1.0] - 2026-12-16
+
+The first release of the FKFC fork, on upstream zecnero-bridge 0.2.0
+(`5d6a69a`). Mining, the share check and the node contract are upstream's.
+
+### Added
+
+- A full-screen text interface (summary, per-rig table, settings, log) when
+  started in a terminal; the same table in the log every 10 s otherwise.
+- Auto-tune of each connection's share difficulty (`var_diff`,
+  `shares_per_minute`, `start_share_difficulty`, `min_share_difficulty`), a
+  remembered difficulty per rig, and `d=<difficulty>` in the password.
+- Solo difficulty (`solo_difficulty`).
+- Backup nodes with failover (`backup_urls`), and found blocks offered to every
+  answering node.
+- Prometheus metrics (`[metrics] listen_addr`).
+- Refused blocks saved under `block_dir`.
+- The stop reason (Ctrl-C, SIGTERM, SIGHUP, SIGQUIT) in the log.
+- A 0.5% developer fee as a second coinbase output, on by default,
+  `dev_fee_percent = 0` turns it off; checked against the node's own coinbase
+  ID and with the node in proposal mode before it is served. `--check-template`
+  checks the fee block too.
+
+### Changed
+
+- The binary and config file are `fkfc-zecnero-bridge` and
+  `fkfc-zecnero-bridge.toml`; the default RPC URL is Mainnet's port 8732.
+- Accepted shares are logged at debug level (the table counts them).
 
 ## [0.2.0] - Unreleased
 

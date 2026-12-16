@@ -1,136 +1,146 @@
-<div align="center">
+# fkfc-zecnero-bridge
 
-<img alt="zecnero-bridge" src="assets/banner.png" width="900">
+**In plain English:** this lets you mine Zecnero (ZMR) on your own, without a
+pool, with any number of rigs. You run a Zecnero node (`zecnerod`), you run
+this program next to it, and you point your rigs at it. When one of your rigs
+finds a block, the reward goes to your own address.
 
-[![role](https://img.shields.io/badge/role-solo%20mining%20bridge-3B82F6?style=flat-square)](#what-it-is)
-[![protocol](https://img.shields.io/badge/protocol-stratum-8250DF?style=flat-square)](#how-it-works)
-[![status](https://img.shields.io/badge/status-testnet-2F9E44?style=flat-square)](#status)
-[![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-3A4149?style=flat-square)](#license)
+It is a fork of the official [zecnero-bridge](https://gitlab.com/zecnero/zecnero-bridge)
+0.2.0 (MIT OR Apache-2.0, upstream commit `5d6a69a`). Everything the official
+bridge does, it still does in the same way, including rechecking the proof of
+work of every share. On top it adds what a farm of rigs needs:
 
-[![spec](https://img.shields.io/badge/protocol%20specification-PDF-8250DF?style=flat-square)](https://zecnero.org/zecnero-protocol.pdf)
-[![website](https://img.shields.io/badge/zecnero.org-website-15181D?style=flat-square)](https://zecnero.org)
-[![discord](https://img.shields.io/badge/Discord-join-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/8ws4YUJgfv)
+- **A live screen** (in `screen`, `tmux` or SSH): one row per rig with its
+  miner, share difficulty, hashrate over 10 minutes, 1 hour and 24 hours,
+  accepted / stale / invalid shares, blocks, last share and time online; a
+  summary with the node, the network, your share of it, how often you should
+  find a block, and blocks found and refused. `S` settings, `L` log, `Q` quit.
+  Under systemd the same table is printed to the log every 10 seconds.
+- **Auto-tune** (vardiff): each connection's share difficulty follows its
+  hashrate, aiming for about 6 shares a minute, so a small rig and a big one
+  both report often. A rig that reconnects starts where it was. A miner can pin
+  its own difficulty with the password `d=50000`.
+- **Solo difficulty**: miners get the network target and send only blocks.
+- **Backup nodes**: more `zecnerod`s, used in order when the main one stops
+  answering, falls behind or has no peers; back to the main one once it has
+  been healthy for three checks in a row. A found block is offered to every
+  answering node if the one in use cannot take it.
+- **Prometheus metrics** (`zmr_*`): bridge, per-rig and per-node figures.
+- **Refused blocks are saved** as hex under `blocks/` for inspection.
+- **The log always says why the bridge stopped** (Ctrl-C, SIGTERM, SIGHUP,
+  SIGQUIT).
+- **A developer fee** of 0.5%, on by default, that you can switch off with one
+  setting. See [below](#developer-fee).
 
-</div>
+The bridge for the wire protocol, the node contract and the share check is the
+official one; see [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md) and
+[docs/config.md](docs/config.md).
 
-> [!NOTE]
-> **Testnet software.** Testnet v1 has been live since 2026-09-24. Testnet coins have no value. Mainnet is planned for Q4 2026 and does not exist yet.
+## Quick start
 
----
+1. **A synced node.** Mainnet `zecnerod` with RPC on `127.0.0.1:8732`, and a
+   transparent `N1...` address of yours as `[mining] miner_address` in
+   `zecnerod.toml` (every block pays it). Check with
+   `fkfc-zecnero-bridge --check-template`: it asks the node to validate the
+   block the bridge would build, with and without the dev fee output, and
+   prints `Node OK, template OK, ready to mine`.
+2. **Settings.** `fkfc-zecnero-bridge generate -o fkfc-zecnero-bridge.toml`
+   writes every setting with what it does. You usually change three:
+   `[node] cookie_path` (the `.cookie` in zecnerod's `[rpc] cookie_dir`),
+   `[stratum] listen_addr` (this machine's LAN address and port, for example
+   `"192.168.1.50:3333"`), and `max_connections` (more than your rig count).
+3. **Run it.** `fkfc-zecnero-bridge -c fkfc-zecnero-bridge.toml`. In a
+   terminal you get the screen; `--no-tui` keeps the plain log.
+4. **Point the rigs at it.** Pool `192.168.1.50:3333`, no TLS.
+   - XMRig (xmrig-zecnero): `-o 192.168.1.50:3333 -u x.rig1 -p x -a rx/zecnero2`
+   - SRBMiner-Multi 3.9.5+: `--algorithm randomzecnero --pool 192.168.1.50:3333 --wallet x.rig1 --disable-gpu`
 
-## What it is
+   The user name is only a label (`anything.rigname` shows as `rigname`, and
+   XMRig's `--rig-id` wins). Blocks pay the node's `miner_address`.
 
-A small daemon that sits between [zecnerod](https://gitlab.com/zecnero/zecnerod) and [xmrig-zecnero](https://gitlab.com/zecnero/xmrig-zecnero) so you can solo mine without a pool.
+**Keep it private.** Like the official bridge, this one has no login of its
+own: anyone who can reach the port can mine to your address. Firewall it to
+your own rigs and never open it to the internet.
 
-The node speaks Zcash-style block templates over JSON-RPC. XMRig speaks stratum. Those two do not meet on their own, and this closes the gap.
+Requirements: x86-64 Linux with glibc 2.39 or newer for the release binary
+(Debian 13, Ubuntu 24.04), or build it yourself. `rx/zecnero2` miners need
+fast-mode RandomX (about 2.5 GB of RAM per miner).
 
-## How it works
+## Developer fee
 
-```
-zecnerod  --(getblocktemplate over RPC)-->  zecnero-bridge  --(stratum jobs)-->  xmrig-zecnero
-          <--(submitblock)------------------                <--(shares)---------
-```
+**In plain English:** the bridge is free. By default, half a percent of each
+block you find goes to the people who made this fork, and you can switch that
+off with one setting. Nothing is taken unless you actually find a block.
 
-The bridge polls the node for templates, hands out stratum jobs, collects shares, recomputes the proof of work of each one, and submits a share that meets the network target back to the node as a block. The check runs in RandomX light mode, with one 256 MiB cache for the current key.
+- **What it does:** every block found through the bridge pays 99.5% of the
+  miner's part of the reward to your address and 0.5% to the developer's
+  address, as one more output of the same coinbase transaction. Funding-stream
+  outputs the node puts in the coinbase are not touched. Shares, hashrate and
+  miners are not touched either.
+- **How to turn it off:** `dev_fee_percent = 0` under `[mining]`. The bridge
+  then serves the node's coinbase unchanged. Nothing else changes.
+- **How it is kept safe:** `zecnerod` builds the coinbase, so the bridge
+  changes it: it recomputes the node's own coinbase ID (ZIP 244) and refuses to
+  touch the template if its answer differs; it only changes a plain version 5
+  transparent coinbase; and before serving each changed template it asks the
+  node, in `getblocktemplate` proposal mode, whether that block would be valid.
+  If the node ever says no, the fee is switched off until the bridge restarts
+  and every block pays you in full; the log says so in one line.
+- **How to check it:** the log says `dev fee: 0.50% ... to N1...` at start (or
+  `dev fee: off`), the screen shows it on the Mode line, the metric
+  `zmr_dev_fee_percent` exports it, and the split is visible on chain in every
+  block's coinbase. The address is `DEV_FEE_ADDRESS` in `src/devfee.rs`.
+- The fee is capped at 5%. On Testnet and Regtest it is off.
 
-From NU2 the proof of work is `rx/zecnero2`, RandomX v2 with the Zecnero salt: each job names its algorithm, `rx/zecnero` below NU2 and `rx/zecnero2` from it, as the node's template does, and under `rx/zecnero2` the bridge checks the share's commitment, `BLAKE2b-256(input || hash)`, as for Monero's `rx/2`.
+## Settings added by the fork
 
-Solo mining means exactly that. A found block pays the full subsidy to the address you configured. No block means no payout, however long you run.
+All in the file `generate` prints, each with an explanation.
 
-## Running it
+| section | key | default | what it does |
+|---|---|---|---|
+| `[node]` | `backup_urls` | `[]` | backup nodes, in order; `http://user:pass@host:port` for their own login |
+| `[mining]` | `dev_fee_percent` | `0.5` | developer fee, 0 = off |
+| `[mining]` | `solo_difficulty` | `false` | miners get the network target |
+| `[mining]` | `block_dir` | `"blocks"` | where refused blocks are saved |
+| `[stratum]` | `var_diff` | `true` | auto-tune each connection's share difficulty |
+| `[stratum]` | `shares_per_minute` | `6.0` | what auto-tune aims for |
+| `[stratum]` | `start_share_difficulty` | `100000` | a new rig's first difficulty |
+| `[stratum]` | `min_share_difficulty` | `1000` | auto-tune's floor |
+| `[display]` | `tui` | `true` | the screen, when started in a terminal |
+| `[display]` | `color` | `"auto"` | colours |
+| `[display]` | `stats_interval_secs` | `10` | the log table's interval without a screen |
+| `[display]` | `rolling_stats` | `false` | share counts over 24 h instead of since start |
+| `[display]` | `remove_disconnected` | `false` | drop rigs as they disconnect |
+| `[display]` | `log_file` | `"fkfc-zecnero-bridge.log"` | the log file while the screen is up |
+| `[metrics]` | `listen_addr` | unset | Prometheus endpoint |
 
-Start a node first, with RPC on and a miner address set. `zecnerod generate --network testnet -o zecnerod.toml` writes a config with `listen_addr = "127.0.0.1:18732"` under `[rpc]`; uncomment `miner_address` under `[mining]` and put your address there:
+`share_difficulty` (upstream) still sets one fixed difficulty for everyone and
+then takes precedence over auto-tune. The default RPC port is Mainnet's 8732
+(upstream's default is Testnet's 18732).
 
-```bash
-zecnerod -c zecnerod.toml
-```
+## The screen
 
-Then check the bridge can use the node, and start it:
-
-```bash
-zecnero-bridge --check-template
-zecnero-bridge
-```
-
-With no config file the bridge uses the defaults: the node at `http://127.0.0.1:18732`, the node's RPC cookie at its default location, and miners on `127.0.0.1:3333`. It takes the network from the node.
-
-Then point the miner at the bridge:
-
-```json
-{
-  "pools": [
-    { "url": "127.0.0.1:3333", "algo": "rx/zecnero", "user": "x" }
-  ]
-}
-```
-
-The address that gets paid is the node's `miner_address`. The `user` field in the miner config is a label and the bridge ignores it.
-
-`algo` is only the fallback for a job that names no algorithm. XMRig takes each job's algorithm from the job, so it switches to `rx/zecnero2` at the NU2 height with no restart. From NU2 the node has to be zecnerod 0.3.0 or later and the miner an xmrig-zecnero that mines `rx/zecnero2`; the bridge logs a warning for a node or a miner that predates NU2.
-
-## Configuration
-
-`zecnero-bridge generate -o zecnero-bridge.toml` writes a complete config file, with every key, its default, and what it does. The full schema, the credential and network logic, and the messages the bridge prints are in [docs/config.md](docs/config.md).
-
-## Regtest
-
-Regtest is the place to develop against. The node needs to be started on Regtest and the bridge handles the rest without special configuration.
-
-Worth knowing: Regtest difficulty is trivial, so blocks arrive as fast as the miner can submit them. That is useful for checking the plumbing and tells you nothing about real hashrate.
-
-## Status
-
-| | |
+| key | what it does |
 |---|---|
-| Template polling and stratum jobs | Working on Regtest |
-| Share validation (each share's RandomX hash recomputed) and block submission | Working on Regtest |
-| `rx/zecnero2` share check (each share's commitment recomputed, from NU2) | Checked against the `rx/zecnero2` vectors; not yet run against a node across NU2 |
-| Multiple concurrent miners | Supported |
-| Testnet | Live since 2026-09-24, shipped by the miner installer |
-| Mainnet | Not launched, planned for Q4 2026 |
+| `S` | settings: Up/Down to choose, Enter to change (switches flip, others ask for a value). Changes apply at once except the dev fee (next start). Red = affects what you earn, yellow = the bridge's work, green = display only |
+| `W` | (in settings) write the settings to the `--config` file (mode 0600, the old one kept as `.bak`) |
+| `L` | the log; Up/Down/PgUp/PgDn scroll |
+| `Esc` | back |
+| `Q` | quit, after asking |
 
-## Building
+Rows: green = found a block, yellow `!` = no share for two minutes, red `!` =
+more than 1% invalid shares, grey = offline (kept a day).
 
-The build compiles RandomX, so it needs `cmake` and a C++ compiler (`build-essential` on Debian or Ubuntu).
+## Build
 
-```bash
-git clone https://gitlab.com/zecnero/zecnero-bridge.git
-cd zecnero-bridge
-cargo build --release
-```
+    cargo build --release        # target/release/fkfc-zecnero-bridge
+    cargo test --release         # upstream's tests plus the fork's
 
-The binary is `target/release/zecnero-bridge`. Prebuilt Linux archives are on downloads.zecnero.org, and the one-command installer on [zecnero.org/mine](https://zecnero.org/mine) fetches and verifies them.
+Needs Rust 1.88+, cmake, clang and a C++ compiler (RandomX is built from
+source).
 
-## Tests
+## Licence
 
-```bash
-cargo test
-```
-
-The Regtest test runs a real node, so it is ignored by default:
-
-```bash
-ZECNEROD=/path/to/zecnerod cargo test --test regtest -- --ignored
-```
-
-Fuzz targets for stratum requests, request lines, templates and targets live in `fuzz/` and run with `cargo fuzz`.
-
-## Repositories
-
-| Repository | What it is |
-|---|---|
-| [zecnerod](https://gitlab.com/zecnero/zecnerod) | the node |
-| [xmrig-zecnero](https://gitlab.com/zecnero/xmrig-zecnero) | the miner |
-| **zecnero-bridge** | this bridge |
-| [randomx-zecnero](https://gitlab.com/zecnero/randomx-zecnero) | RandomX with the Zecnero salt |
-| [randomx-vectors](https://gitlab.com/zecnero/randomx-vectors) | test vectors and their generator |
-| [zecnero-seeder](https://gitlab.com/zecnero/zecnero-seeder) | the DNS seeder |
-| [zecnero-site](https://gitlab.com/zecnero/zecnero-site) | the website |
-
-Website: [zecnero.org](https://zecnero.org).
-
-## License
-
-Licensed under either the Apache License 2.0 ([`LICENSE-APACHE`](LICENSE-APACHE)) or the MIT license ([`LICENSE-MIT`](LICENSE-MIT)), at your option, matching zecnerod. This is the `license` field in `Cargo.toml`.
-
-Report security issues privately to **zecnero@proton.me** before posting anywhere public.
+MIT OR Apache-2.0, as upstream: [LICENSE-MIT](LICENSE-MIT),
+[LICENSE-APACHE](LICENSE-APACHE). Copyright the Zecnero developers and the FKFC
+contributors.

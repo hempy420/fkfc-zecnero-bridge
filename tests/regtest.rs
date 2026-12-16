@@ -133,12 +133,14 @@ use_color = false
                 long_poll: true,
                 poll_interval_secs: 1,
                 retry_interval_secs: 1,
+                ..MiningConfig::default()
             },
             stratum: StratumConfig {
                 listen_addr: free_addr(),
                 ..StratumConfig::default()
             },
             network: None,
+            ..Config::default()
         }
     }
 
@@ -224,7 +226,7 @@ async fn the_bridge_detects_regtest_checks_a_template_and_mines_a_block() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_zecnero-bridge"))
+    let output = Command::new(env!("CARGO_BIN_EXE_fkfc-zecnero-bridge"))
         .arg("--check-template")
         .arg("-c")
         .arg(&bridge_config)

@@ -1,13 +1,21 @@
 [package]
-name = "zecnero-bridge"
-version = "0.2.0"
-authors = ["Zecnero developers"]
+name = "fkfc-zecnero-bridge"
+# The FKFC fork of zecnero-bridge 0.2.0 (upstream commit 5d6a69a).
+version = "0.1.0"
+authors = ["Zecnero developers", "FKFC"]
 license = "MIT OR Apache-2.0"
 edition = "2021"
 rust-version = "1.88"
-description = "Serves Zecnero block templates to RandomX miners as stratum jobs"
+description = "Serves Zecnero block templates to RandomX miners as stratum jobs (FKFC fork: screen, auto-tune, failover, metrics, dev fee)"
+repository = "https://github.com/hempy420/fkfc-zecnero-bridge"
+
+[lib]
+name = "zecnero_bridge"
+path = "src/lib.rs"
 
 [dependencies]
+blake2b_simd = "1"
+crossterm = "0.28"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
 hex = "0.4"

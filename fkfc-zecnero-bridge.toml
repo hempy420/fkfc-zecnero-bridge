@@ -1,4 +1,4 @@
-# zecnero-bridge configuration.
+# fkfc-zecnero-bridge configuration (the FKFC fork of zecnero-bridge).
 #
 # Every value below is the default, and a missing key keeps its default, so a
 # file only needs the lines you change. Without any file the bridge runs on
@@ -12,7 +12,7 @@
 [node]
 # zecnerod's JSON-RPC endpoint, which is [rpc] listen_addr in zecnerod.toml.
 # Plain HTTP. Mainnet is 8732, Testnet and Regtest 18732.
-rpc_url = "http://127.0.0.1:18732"
+rpc_url = "http://127.0.0.1:8732"
 
 # zecnerod's RPC cookie, <[rpc] cookie_dir>/.cookie. Unset means zecnerod's
 # default: ~/.cache/zebra/.cookie on Linux, ~/Library/Caches/zebra/.cookie on
@@ -35,6 +35,12 @@ timeout_secs = 10
 # there is new work, so on a quiet chain it holds the call for a long time.
 long_poll_timeout_secs = 3600
 
+# FKFC: more nodes, used in order when the main one stops answering, falls
+# behind or has no peers; the bridge goes back to the main node once it has been
+# healthy for three checks in a row. Each uses the main node's login unless its
+# URL carries one: "http://user:password@192.168.1.20:8732".
+backup_urls = []
+
 [mining]
 # Pass the node's longpollid back, so it answers as soon as the tip or the
 # mempool changes instead of on a timer.
@@ -46,6 +52,19 @@ poll_interval_secs = 10
 
 # Seconds to wait after a failed call, or between sync progress checks.
 retry_interval_secs = 5
+
+# FKFC developer fee, percent of the miner's part of each block reward, paid as
+# a second output of the same coinbase. 0 turns it off. Nothing is taken unless
+# a block is found. The bridge checks every fee block with the node first and
+# switches the fee off for the run if the node would refuse it.
+dev_fee_percent = 0.5
+
+# FKFC solo difficulty: give miners the network target, so they only send
+# blocks. You earn the same, but lose the hashrate readings.
+solo_difficulty = false
+
+# FKFC: folder for blocks the node refused, saved as hex. Empty = not saved.
+block_dir = "blocks"
 
 [stratum]
 # Where miners connect. The bridge has no authentication of its own: every
@@ -102,3 +121,45 @@ max_nonces_per_job = 100000
 # submitted as blocks. Unset means the network target: every share is a block,
 # and a solo miner can show nothing accepted for a long time.
 # share_difficulty = 10000
+
+# FKFC auto-tune: adjust each connection's share difficulty so it sends about
+# shares_per_minute shares. Ignored when share_difficulty is set. A miner can
+# pin its own with the password "d=50000".
+var_diff = true
+
+# The share rate auto-tune aims for, per connection.
+shares_per_minute = 6.0
+
+# The difficulty a rig starts at; a rig that reconnects starts at its last one.
+start_share_difficulty = 100000
+
+# The lowest difficulty auto-tune goes down to.
+min_share_difficulty = 1000
+
+[display]
+# FKFC: a full-screen text interface when started in a terminal (screen, tmux,
+# SSH). Under systemd, or with the output going to a file, the stats table is
+# printed every stats_interval_secs instead.
+tui = true
+
+# Colours on the screen: "auto" (only in a terminal and without NO_COLOR),
+# "true" or "false".
+color = "auto"
+
+# Seconds between stats tables in the log when there is no screen.
+stats_interval_secs = 10
+
+# Share counts in the table cover the last 24 hours instead of since the start.
+rolling_stats = false
+
+# Drop a rig from the table as soon as it disconnects (otherwise it stays a
+# day, marked offline).
+remove_disconnected = false
+
+# The log file while the screen is up. Empty = none.
+log_file = "fkfc-zecnero-bridge.log"
+
+[metrics]
+# FKFC: serve Prometheus metrics (zmr_*) here. Unset = off. Keep it on a
+# private address.
+# listen_addr = "127.0.0.1:2115"

@@ -418,11 +418,13 @@ async fn long_polling_against_a_node_without_a_longpollid_still_paces_itself() {
             long_poll: true,
             poll_interval_secs: 60,
             retry_interval_secs: 1,
+            ..MiningConfig::default()
         },
         stratum: StratumConfig {
             listen_addr,
             ..StratumConfig::default()
         },
+        ..Config::default()
     };
 
     tokio::spawn(async move {
@@ -1076,12 +1078,14 @@ async fn bridge_with(
             long_poll: false,
             poll_interval_secs,
             retry_interval_secs: 1,
+            ..MiningConfig::default()
         },
         stratum: StratumConfig {
             listen_addr,
             share_difficulty,
             ..StratumConfig::default()
         },
+        ..Config::default()
     };
 
     tokio::spawn(async move {
@@ -1466,6 +1470,10 @@ async fn serve_node(
 
                 Value::Null
             }
+            // FKFC: the health and screen figures.
+            "getnetworkinfo" => json!({ "connections": 3 }),
+            "getmininginfo" => json!({ "networkhashps": 1000.0 }),
+            "getdifficulty" => json!(1.0),
             other => panic!("the bridge called {other}, which the contract does not have"),
         };
 
@@ -1562,4 +1570,121 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+/// FKFC: starts the bridge with the fork's features on, as the binary does.
+async fn fkfc_bridge(node_addr: SocketAddr, stratum: StratumConfig) -> SocketAddr {
+    let listen_addr = free_port().await;
+    let config = Config {
+        node: node_config(node_addr),
+        mining: MiningConfig {
+            poll_interval_secs: 3600,
+            retry_interval_secs: 1,
+            ..MiningConfig::default()
+        },
+        stratum: StratumConfig {
+            listen_addr,
+            ..stratum
+        },
+        ..Config::default()
+    };
+
+    tokio::spawn(async move {
+        zecnero_bridge::run_with(
+            config,
+            zecnero_bridge::RunOptions {
+                fkfc: true,
+                ..zecnero_bridge::RunOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    listen_addr
+}
+
+/// The stratum target a job at `difficulty` carries against the mock node's
+/// template: the share target, never harder than the network's.
+fn expected_target(_network_job_target: &str, difficulty: u64) -> String {
+    use zecnero_bridge::job::target::stratum_target;
+    let template: Value =
+        serde_json::from_str(include_str!("data/template.json")).unwrap();
+    let network =
+        U256::from_big_endian(&hex::decode(template["target"].as_str().unwrap()).unwrap());
+    let share = zecnero_bridge::job::share_target(network, Some(difficulty));
+    hex::encode(stratum_target(share).unwrap())
+}
+
+#[tokio::test]
+async fn fkfc_rigs_start_at_the_start_difficulty_or_the_one_they_pin() {
+    let (node_addr, _submitted) = mock_node().await;
+    let stratum_addr = fkfc_bridge(
+        node_addr,
+        StratumConfig {
+            start_share_difficulty: 100_000,
+            ..StratumConfig::default()
+        },
+    )
+    .await;
+
+    let mut miner = Miner::connect(stratum_addr).await;
+    let job = miner.login().await;
+    let network_target = "0000000000100000";
+    assert_ne!(job["target"], network_target, "auto-tune serves its own target");
+    assert_eq!(job["target"], expected_target(network_target, 100_000));
+
+    let mut pinned = Miner::connect(stratum_addr).await;
+    let reply = pinned
+        .call(
+            "login",
+            json!({"login": "x.rig2", "pass": "d=400000", "agent": "SRBMiner-MULTI/3.9.5"}),
+        )
+        .await;
+    assert_eq!(
+        reply["result"]["job"]["target"],
+        expected_target(network_target, 400_000)
+    );
+}
+
+#[tokio::test]
+async fn fkfc_without_auto_tune_serves_the_upstream_target() {
+    let (node_addr, _submitted) = mock_node().await;
+    let stratum_addr = fkfc_bridge(
+        node_addr,
+        StratumConfig {
+            var_diff: false,
+            ..StratumConfig::default()
+        },
+    )
+    .await;
+
+    let mut miner = Miner::connect(stratum_addr).await;
+    let job = miner.login().await;
+    assert_eq!(job["target"], "0000000000100000");
+}
+
+#[tokio::test]
+async fn fkfc_bad_shares_are_still_refused_and_never_submitted() {
+    let (node_addr, submitted) = mock_node().await;
+    let stratum_addr = fkfc_bridge(
+        node_addr,
+        StratumConfig {
+            var_diff: false,
+            ..StratumConfig::default()
+        },
+    )
+    .await;
+
+    let mut miner = Miner::connect(stratum_addr).await;
+    let job = miner.login().await;
+    let job_id = job["job_id"].as_str().unwrap().to_string();
+
+    for nonce in ["01000000", "02000000", "03000000", "04000000", "05000000"] {
+        let reply = miner.submit(&job_id, nonce, WINNING_RESULT).await;
+        assert_eq!(reply["error"]["message"], "Invalid share");
+    }
+    assert!(miner.closed().await);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(submitted.lock().unwrap().is_empty());
 }

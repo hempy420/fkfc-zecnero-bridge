@@ -13,9 +13,14 @@ use tokio::sync::watch;
 
 use crate::config::StratumConfig;
 use crate::job::header::{AssemblyError, HeaderPrefix, EXTRA_NONCE_LEN, MINER_NONCE_LEN};
-use crate::job::{target, JobStore, Share, ShareError, Work};
+use crate::job::u256::U256;
+use crate::job::{share_target, target, JobStore, Share, ShareError, Work};
+use crate::live::Live;
 use crate::node::{NodeClient, SubmitOutcome};
+use crate::nodes::NodePool;
 use crate::pow::Verifier;
+use crate::stats::{rig_name, ShareOutcome, Stats};
+use crate::vardiff::{pinned_difficulty, VarDiff};
 
 use self::messages::{
     Algorithm, JobParams, KeepalivedParams, LoginParams, LoginResult, Notification, Request,
@@ -334,6 +339,36 @@ pub struct Server {
     /// The generation of the last work a block went to the node for. Held
     /// while a block is submitted, so blocks go to the node one at a time.
     submitted: tokio::sync::Mutex<Option<u64>>,
+
+    /// FKFC: stats, live settings, backup nodes. `None` serves exactly as
+    /// upstream zecnero-bridge does.
+    fkfc: Option<Fkfc>,
+}
+
+/// What the FKFC features need in a connection.
+#[derive(Debug, Clone)]
+pub struct Fkfc {
+    /// Per-rig figures.
+    pub stats: Arc<Stats>,
+    /// Settings that can change while running.
+    pub live: Arc<Live>,
+    /// The nodes blocks go to.
+    pub pool: Arc<NodePool>,
+    /// Where refused blocks are saved.
+    pub block_dir: Option<std::path::PathBuf>,
+}
+
+/// The stratum difficulty of a target: the hashes a share takes on average.
+pub fn difficulty_of(target: U256) -> u64 {
+    if target.is_zero() {
+        return u64::MAX;
+    }
+    let difficulty = U256::MAX / target;
+    if difficulty > U256::from(u64::MAX) {
+        u64::MAX
+    } else {
+        difficulty.low_u64().max(1)
+    }
 }
 
 impl Server {
@@ -360,7 +395,14 @@ impl Server {
             verifier,
             peers,
             submitted: tokio::sync::Mutex::new(None),
+            fkfc: None,
         }
+    }
+
+    /// Turns on the FKFC features.
+    pub fn with_fkfc(mut self, fkfc: Fkfc) -> Self {
+        self.fkfc = Some(fkfc);
+        self
     }
 }
 
@@ -407,6 +449,10 @@ async fn serve_with<A: Accept>(
 
             if let Err(error) = session(stream, &server, &mut connection).await {
                 tracing::debug!(%peer, %error, "miner disconnected");
+            }
+
+            if let (Some(fkfc), true) = (&server.fkfc, connection.logged_in) {
+                fkfc.stats.disconnect(&connection.name);
             }
 
             // A closed connection's jobs are worthless, and would hold room that
@@ -460,6 +506,18 @@ struct Session {
     /// The last algorithm this connection was warned it did not list, so the
     /// warning is logged once per switch rather than once per job.
     warned: Option<Algorithm>,
+
+    /// FKFC: the rig name the stats table uses.
+    name: String,
+
+    /// FKFC: auto-tune state.
+    vardiff: Option<VarDiff>,
+
+    /// FKFC: a difficulty the miner pinned with `d=` in its password.
+    pinned: Option<u64>,
+
+    /// FKFC: a new job is owed because the difficulty changed.
+    retarget: bool,
 }
 
 impl Session {
@@ -480,7 +538,35 @@ impl Session {
             bad_shares: 0,
             algorithms: None,
             warned: None,
+            name: String::new(),
+            vardiff: None,
+            pinned: None,
+            retarget: false,
         }
+    }
+
+    /// The share target for a job from `work`, and its difficulty: the
+    /// upstream target without FKFC, else solo, pinned, fixed or auto-tuned.
+    fn job_target(&self, work: &Work, fkfc: Option<&Fkfc>) -> U256 {
+        let Some(fkfc) = fkfc else {
+            return work.share_target;
+        };
+        let settings = fkfc.live.get();
+
+        if settings.solo_difficulty {
+            return work.network_target;
+        }
+
+        // Pinned by the miner, else fixed for everyone, else auto-tuned; with
+        // auto-tune off and nothing fixed, the network target, as upstream.
+        let difficulty = self.pinned.or(settings.share_difficulty).or_else(|| {
+            settings
+                .var_diff
+                .then(|| self.vardiff.as_ref().map(VarDiff::difficulty))
+                .flatten()
+        });
+
+        share_target(work.network_target, difficulty)
     }
 
     /// Counts a bad share, and closes the connection after the reply to the
@@ -544,19 +630,36 @@ impl Session {
     }
 
     /// Cuts a job for this connection from the current work, and records it.
+    #[cfg(test)]
     fn issue_job(
         &mut self,
         work: &Arc<Work>,
         store: &Mutex<JobStore>,
     ) -> Result<JobParams, AssemblyError> {
+        self.issue_job_fkfc(work, store, None)
+    }
+
+    /// [`Self::issue_job`] at the FKFC share target.
+    fn issue_job_fkfc(
+        &mut self,
+        work: &Arc<Work>,
+        store: &Mutex<JobStore>,
+        fkfc: Option<&Fkfc>,
+    ) -> Result<JobParams, AssemblyError> {
         let prefix = HeaderPrefix::new(&work.template, self.next_extra_nonce())?;
         let blob = hex::encode(prefix.job_blob()?);
-        let target = hex::encode(target::stratum_target(work.share_target)?);
+        let share = self.job_target(work, fkfc);
+        let target = hex::encode(target::stratum_target(share)?);
 
         let job_id = store
             .lock()
             .expect("job store lock is never poisoned")
-            .insert(&self.id, work.clone(), prefix);
+            .insert_with_target(&self.id, work.clone(), prefix, share);
+
+        if let Some(fkfc) = fkfc {
+            fkfc.stats
+                .set_difficulty(&self.name, difficulty_of(std::cmp::max(share, work.network_target)));
+        }
 
         self.warn_unlisted(work.algorithm);
 
@@ -591,6 +694,8 @@ async fn session(stream: TcpStream, server: &Server, session: &mut Session) -> s
     // `login_timeout` until it logs in, then `idle_timeout`. A job pushed to the
     // miner is not the miner sending, so it does not reset the deadline.
     let mut last_request = tokio::time::Instant::now();
+    let mut tick = tokio::time::interval(VarDiff::tick());
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         let timeout = if session.logged_in {
@@ -625,6 +730,29 @@ async fn session(stream: TcpStream, server: &Server, session: &mut Session) -> s
                 if session.closing {
                     return Ok(());
                 }
+
+                if std::mem::take(&mut session.retarget) {
+                    push_current_job(session, server, &work, &mut writer, write_timeout).await?;
+                }
+            }
+
+            _ = tick.tick() => {
+                let Some(fkfc) = &server.fkfc else { continue };
+                let settings = fkfc.live.get();
+                if !session.logged_in || !settings.var_diff || session.pinned.is_some()
+                    || settings.share_difficulty.is_some() || settings.solo_difficulty {
+                    continue;
+                }
+                let Some(vardiff) = session.vardiff.as_mut() else { continue };
+                if let Some(new) = vardiff.update(
+                    std::time::Instant::now(),
+                    false,
+                    settings.shares_per_minute,
+                    settings.min_share_difficulty,
+                ) {
+                    tracing::debug!(miner = %session.name, difficulty = new, "no shares, lowering the difficulty");
+                    push_current_job(session, server, &work, &mut writer, write_timeout).await?;
+                }
             }
 
             changed = work.changed() => {
@@ -643,7 +771,7 @@ async fn session(stream: TcpStream, server: &Server, session: &mut Session) -> s
                     continue;
                 };
 
-                match session.issue_job(&current, &server.store) {
+                match session.issue_job_fkfc(&current, &server.store, server.fkfc.as_ref()) {
                     Ok(job) => {
                         tracing::debug!(
                             miner = %session.label,
@@ -661,6 +789,32 @@ async fn session(stream: TcpStream, server: &Server, session: &mut Session) -> s
                     }
                 }
             }
+        }
+    }
+}
+
+/// FKFC: sends the connection a new job from the current work, at its current
+/// share target (after its difficulty changed).
+async fn push_current_job<W: AsyncWriteExt + Unpin>(
+    session: &mut Session,
+    server: &Server,
+    work: &watch::Receiver<Option<Arc<Work>>>,
+    writer: &mut W,
+    write_timeout: Duration,
+) -> std::io::Result<()> {
+    let current = work.borrow().clone();
+    let Some(current) = current else {
+        return Ok(());
+    };
+
+    match session.issue_job_fkfc(&current, &server.store, server.fkfc.as_ref()) {
+        Ok(job) => {
+            let notification = Notification::job(job);
+            write_line(writer, &serde_json::to_string(&notification)?, write_timeout).await
+        }
+        Err(error) => {
+            tracing::error!(%error, "could not cut a job at the new difficulty");
+            Ok(())
         }
     }
 }
@@ -768,6 +922,23 @@ fn login(
     });
     session.algorithms = params.algo.clone();
 
+    if let Some(fkfc) = &server.fkfc {
+        session.name = printable(&rig_name(
+            &params.login,
+            params.rigid.as_deref(),
+            &params.agent,
+            session.addr,
+        ));
+        session.pinned = pinned_difficulty(&params.pass);
+        let settings = fkfc.live.get();
+        let start = session
+            .pinned
+            .or_else(|| fkfc.stats.remembered_difficulty(&session.name))
+            .unwrap_or(settings.start_share_difficulty)
+            .max(settings.min_share_difficulty.max(1));
+        session.vardiff = Some(VarDiff::new(start, std::time::Instant::now()));
+    }
+
     // `borrow_and_update` marks this work as seen, so the connection is not
     // immediately pushed the job it is about to be given here.
     let current = work.borrow_and_update().clone();
@@ -779,7 +950,7 @@ fn login(
         ));
     };
 
-    let job = match session.issue_job(&current, &server.store) {
+    let job = match session.issue_job_fkfc(&current, &server.store, server.fkfc.as_ref()) {
         Ok(job) => job,
         Err(error) => {
             tracing::error!(%error, "could not cut a job for a miner that just logged in");
@@ -788,6 +959,12 @@ fn login(
     };
 
     session.logged_in = true;
+
+    if let Some(fkfc) = &server.fkfc {
+        let difficulty = session.vardiff.as_ref().map_or(0, VarDiff::difficulty);
+        fkfc.stats
+            .connect(&session.name, &printable(&params.agent), session.addr, difficulty);
+    }
 
     tracing::info!(
         miner = %session.label,
@@ -871,6 +1048,7 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
         }
     };
 
+    let claim_target = claim.share_target;
     let share = match claim.judge(&computed) {
         Ok(share) => share,
         Err(error) => return rejected(id, server, session, &job_id, error),
@@ -879,8 +1057,31 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
     session.bad_shares = 0;
     server.peers.record_good_share(session.addr);
 
+    if let Some(fkfc) = &server.fkfc {
+        fkfc.stats
+            .share(&session.name, difficulty_of(claim_target), ShareOutcome::Accepted);
+        let settings = fkfc.live.get();
+        if settings.var_diff
+            && session.pinned.is_none()
+            && settings.share_difficulty.is_none()
+            && !settings.solo_difficulty
+        {
+            if let Some(vardiff) = session.vardiff.as_mut() {
+                if let Some(new) = vardiff.update(
+                    std::time::Instant::now(),
+                    true,
+                    settings.shares_per_minute,
+                    settings.min_share_difficulty,
+                ) {
+                    tracing::debug!(miner = %session.name, difficulty = new, "share difficulty changed");
+                    session.retarget = true;
+                }
+            }
+        }
+    }
+
     let Share::Block(block) = share else {
-        tracing::info!(miner = %session.label, %job_id, "share accepted");
+        tracing::debug!(miner = %session.label, %job_id, "share accepted");
 
         return ok_reply(id, "OK");
     };
@@ -911,7 +1112,22 @@ async fn submit(request: Request, id: Value, session: &mut Session, server: &Ser
         "share meets the network target, submitting the block",
     );
 
-    let outcome = server.node.submit_block(&block.hex).await;
+    let outcome = match &server.fkfc {
+        Some(fkfc) => fkfc.pool.submit_block(&block.hex).await,
+        None => server.node.submit_block(&block.hex).await,
+    };
+
+    if let Some(fkfc) = &server.fkfc {
+        let taken = match &outcome {
+            Ok(SubmitOutcome::Accepted) => Some(true),
+            Ok(SubmitOutcome::Rejected) => Some(false),
+            _ => None,
+        };
+        fkfc.stats.block(&session.name, block.height, taken);
+        if taken != Some(true) {
+            save_block(fkfc, &block);
+        }
+    }
 
     // A block the node could not be asked about is not counted, so the next
     // winning share on the template is tried.
@@ -972,12 +1188,38 @@ fn rejected(
         note_bad_share(server, session);
     }
 
+    if let Some(fkfc) = &server.fkfc {
+        let outcome = if error == ShareError::StaleJob {
+            ShareOutcome::Stale
+        } else {
+            ShareOutcome::Invalid
+        };
+        fkfc.stats.share(&session.name, 0, outcome);
+    }
+
     error_reply(id, &error.to_string())
+}
+
+/// FKFC: keeps a block the node did not take, for inspection.
+fn save_block(fkfc: &Fkfc, block: &crate::job::BlockSubmission) {
+    let Some(dir) = &fkfc.block_dir else {
+        return;
+    };
+    let path = dir.join(format!("{}-{}.hex", block.height, block.block_hash_display()));
+    let result = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, &block.hex));
+    match result {
+        Ok(()) => tracing::warn!(path = %path.display(), "saved the block the node did not take"),
+        Err(error) => tracing::error!(%error, "could not save the block the node did not take"),
+    }
 }
 
 /// Answers a share whose fields cannot be read, which counts as a bad share.
 fn malformed(id: Value, server: &Server, session: &mut Session) -> String {
     note_bad_share(server, session);
+
+    if let Some(fkfc) = &server.fkfc {
+        fkfc.stats.share(&session.name, 0, ShareOutcome::Invalid);
+    }
 
     error_reply(id, "Malformed share")
 }
