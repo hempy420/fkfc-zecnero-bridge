@@ -1,7 +1,7 @@
 //! FKFC backup nodes: the main node and any backups, one of them in use.
 //!
 //! Every node is checked every [`CHECK_INTERVAL`]. A node is ready when it
-//! answers, is at its tip, and (on Mainnet) has a peer. The bridge leaves the
+//! answers, can serve work (see [`serves_work`]), and (on Mainnet) has a peer. The bridge leaves the
 //! node in use after [`FAILS_TO_LEAVE`] failed checks in a row, for the first
 //! ready node in the list, and goes back to a node higher in the list only
 //! after [`GOODS_TO_RETURN`] good checks in a row, so a node that flaps does not
@@ -15,7 +15,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::config::{Network, NodeConfig};
-use crate::node::{NodeClient, NodeError, SubmitOutcome};
+use crate::node::{BlockchainInfo, NodeClient, NodeError, SubmitOutcome};
 use crate::stats::{NodeStatus, Stats};
 
 /// How often each node is checked.
@@ -290,7 +290,24 @@ async fn check(node: &NodeClient, network: Network) -> (bool, bool, Option<u64>,
 
     let has_peers = network != Network::Mainnet || peers.unwrap_or(0) > 0;
 
-    (true, info.is_at_tip() && has_peers, peers, Some(latency), wrong)
+    let ready = has_peers && serves_work(node, &info).await;
+
+    (true, ready, peers, Some(latency), wrong)
+}
+
+/// Whether a node that answers can hand out work.
+///
+/// `estimatedheight` in `getblockchaininfo` is worked out from the clock, so
+/// it keeps rising while the network waits for a slow block: a node at the
+/// real tip then looks several blocks behind it. On Mainnet, with 75 s blocks,
+/// that was three blocks or more about 9% of the time (2026-12-17), and the
+/// screen and the `zmr_node_synced` metric flickered to "not ready" while work
+/// and blocks carried on. So within two blocks of the estimate a node is ready
+/// at once, and further out the node is asked for a template: `zecnerod`
+/// refuses one while it is really behind (its own sync status, and an
+/// estimate more than 100 blocks ahead), so its own answer decides.
+pub async fn serves_work(node: &NodeClient, info: &BlockchainInfo) -> bool {
+    info.is_at_tip() || node.block_template(None).await.is_ok()
 }
 
 /// Network hashrate and difficulty from the node in use.

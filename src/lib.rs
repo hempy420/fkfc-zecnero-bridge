@@ -544,7 +544,8 @@ async fn template_task(
 
 /// FKFC: the template with the developer fee output, if the fee is on and the
 /// node agrees the changed block is valid; otherwise the node's template as it
-/// came. A refusal switches the fee off for the rest of the run.
+/// came. A refusal switches the fee off for the rest of the run, except one
+/// that only says the tip moved during the check.
 async fn with_dev_fee(node: &NodeClient, template: BlockTemplate, dev_fee: &DevFee) -> BlockTemplate {
     if !dev_fee.active() {
         return template;
@@ -573,6 +574,12 @@ async fn with_dev_fee(node: &NodeClient, template: BlockTemplate, dev_fee: &DevF
         Ok(ProposalOutcome::Valid) => {
             tracing::debug!(height = changed.height, "the node accepts the dev fee block");
             changed
+        }
+        Ok(outcome @ ProposalOutcome::Rejected(_)) if outcome.is_stale_tip() => {
+            // A new block came in meanwhile: this template is stale anyway,
+            // and the next one is checked as usual.
+            tracing::info!(height = changed.height, "the tip moved during the dev fee check; this template goes out without the fee");
+            template
         }
         Ok(ProposalOutcome::Rejected(reason)) => {
             dev_fee.mark_broken();

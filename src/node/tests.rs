@@ -254,3 +254,21 @@ fn submit_outcomes_are_the_node_s_own_strings() {
         "duplicate-inconclusive"
     );
 }
+
+#[test]
+fn a_proposal_refused_because_the_tip_moved_is_a_stale_tip() {
+    // The reason zecnerod 1.0.0 gave on Mainnet, 2026-12-16 09:20 UTC.
+    let outcome = ProposalOutcome::Rejected(
+        "block-source-validateproposal-proposal-is-not-based-on-the-current-best-chain-tip-\
+         previous-block-hash-must-be-the-best-chain-tip"
+            .to_string(),
+    );
+    assert!(outcome.is_stale_tip());
+}
+
+#[test]
+fn a_proposal_refused_for_its_contents_is_not_a_stale_tip() {
+    assert!(!ProposalOutcome::Rejected("bad-cb-amount".to_string()).is_stale_tip());
+    assert!(!ProposalOutcome::Rejected("bad-txns-coinbase-output".to_string()).is_stale_tip());
+    assert!(!ProposalOutcome::Valid.is_stale_tip());
+}

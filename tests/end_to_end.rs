@@ -829,6 +829,48 @@ async fn a_request_for_another_method_goes_through_the_same_client() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[tokio::test]
+async fn a_node_at_its_estimated_tip_serves_work_without_a_template_request() {
+    let (node_addr, _submitted, counts) = mock_node_counting(MockNodeOptions {
+        at_tip: true,
+        failing_templates: usize::MAX,
+        ..MockNodeOptions::default()
+    })
+    .await;
+    let node = NodeClient::new(&node_config(node_addr)).unwrap();
+
+    let info = node.blockchain_info().await.unwrap();
+    assert!(info.is_at_tip());
+    assert!(zecnero_bridge::nodes::serves_work(&node, &info).await);
+    assert_eq!(counts.failed_templates(), 0);
+}
+
+#[tokio::test]
+async fn a_node_behind_the_clock_estimate_that_hands_out_templates_serves_work() {
+    // A slow block: the estimate has run ahead of the node's tip, but the node
+    // still gives templates, so it is ready.
+    let (node_addr, _submitted) = mock_node_with(MockNodeOptions::default()).await;
+    let node = NodeClient::new(&node_config(node_addr)).unwrap();
+
+    let info = node.blockchain_info().await.unwrap();
+    assert!(!info.is_at_tip());
+    assert!(zecnero_bridge::nodes::serves_work(&node, &info).await);
+}
+
+#[tokio::test]
+async fn a_node_behind_its_estimate_that_refuses_templates_does_not_serve_work() {
+    let (node_addr, _submitted) = mock_node_with(MockNodeOptions {
+        failing_templates: usize::MAX,
+        ..MockNodeOptions::default()
+    })
+    .await;
+    let node = NodeClient::new(&node_config(node_addr)).unwrap();
+
+    let info = node.blockchain_info().await.unwrap();
+    assert!(!info.is_at_tip());
+    assert!(!zecnero_bridge::nodes::serves_work(&node, &info).await);
+}
+
 /// A fresh directory under the system's temporary directory.
 fn temp_path(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(

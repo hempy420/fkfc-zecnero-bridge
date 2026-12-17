@@ -1,7 +1,7 @@
 [package]
 name = "fkfc-zecnero-bridge"
 # The FKFC fork of zecnero-bridge 0.2.0 (upstream commit 5d6a69a).
-version = "0.1.0"
+version = "0.1.1"
 authors = ["Zecnero developers", "FKFC"]
 license = "MIT OR Apache-2.0"
 edition = "2021"

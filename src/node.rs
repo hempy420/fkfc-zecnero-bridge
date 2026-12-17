@@ -73,6 +73,23 @@ pub enum ProposalOutcome {
     Rejected(String),
 }
 
+impl ProposalOutcome {
+    /// FKFC: whether a rejection only says the block is no longer on the best
+    /// chain tip: a new block arrived between the template and the proposal.
+    /// That says nothing about the block itself (Mainnet, 2026-12-16 09:20 UTC:
+    /// `block-source-validateproposal-proposal-is-not-based-on-the-current-
+    /// best-chain-tip-previous-block-hash-must-be-the-best-chain-tip`).
+    pub fn is_stale_tip(&self) -> bool {
+        match self {
+            Self::Valid => false,
+            Self::Rejected(reason) => {
+                let reason = reason.to_ascii_lowercase().replace(['-', '_'], " ");
+                reason.contains("best chain tip")
+            }
+        }
+    }
+}
+
 /// The Testnet's genesis block hash, as `getblockhash 0` prints it.
 ///
 /// `zecnerod` reports `chain: "test"` for Regtest as well as the Testnet, so

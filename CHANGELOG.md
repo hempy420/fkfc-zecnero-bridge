@@ -6,6 +6,23 @@ upstream zecnero-bridge) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
+## fkfc-zecnero-bridge [0.1.1] - 2026-12-17
+
+### Fixed
+
+- The node no longer shows as "NOT READY" (screen, log and the
+  `zmr_node_synced` metric) every time a block is slow. `estimatedheight` is
+  worked out from the clock and runs ahead of the real tip while the network
+  waits for a block; a node more than two blocks behind it is now asked for a
+  template, and is ready when it hands one out (`zecnerod` refuses while it is
+  really behind). Mining was never affected: work came from the node's
+  templates throughout. Backup-node failover uses the same check.
+- A new block arriving while the node checks a block with the dev fee in it
+  no longer switches the dev fee off until a restart. The node's reason then
+  only says the block is not on the best chain tip; that template goes out
+  without the fee and the next one is checked as usual. Other refusals still
+  switch the fee off.
+
 ## fkfc-zecnero-bridge [0.1.0] - 2026-12-16
 
 The first release of the FKFC fork, on upstream zecnero-bridge 0.2.0
