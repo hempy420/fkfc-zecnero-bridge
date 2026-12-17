@@ -85,7 +85,9 @@ off with one setting. Nothing is taken unless you actually find a block.
   transparent coinbase; and before serving each changed template it asks the
   node, in `getblocktemplate` proposal mode, whether that block would be valid.
   If the node ever says no, the fee is switched off until the bridge restarts
-  and every block pays you in full; the log says so in one line.
+  and every block pays you in full; the log says so in one line. (A "no" that
+  only means a new block arrived during the check is not counted: that
+  template goes out without the fee and the next one is checked.)
 - **How to check it:** the log says `dev fee: 0.50% ... to N1...` at start (or
   `dev fee: off`), the screen shows it on the Mode line, the metric
   `zmr_dev_fee_percent` exports it, and the split is visible on chain in every
